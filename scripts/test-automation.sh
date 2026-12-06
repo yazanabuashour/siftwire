@@ -83,12 +83,12 @@ jq --arg protocol "$protocol" --arg missing_capability "$missing_capability" --a
 EOF
 chmod +x "$temp/bin/runner-result"
 
-cat >"$temp/bin/pi" <<'EOF'
+cat >"$temp/bin/agent-run" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 [[ -z ${SIFTWIRE_NOTES_TOKEN_FILE+x} && -z ${SIFTWIRE_NOTES_API_URL+x} ]] || exit 1
 [[ $PWD == "$HOME/.local/share/siftwire/automation/"* ]]
-[[ $# == 3 && $1 == -p && $2 == --approve ]]
+[[ $# == 3 && $1 == --tier && $2 == default ]]
 prompt_snapshot="${3#Read and follow }"
 prompt_snapshot="${prompt_snapshot%. Read the editorial projection at *}"
 selector_input="${3#*Read the editorial projection at }"
@@ -306,7 +306,7 @@ fi
 jq -cn \
 	'{schema_version:"mailgate/send-result/v2",submission_state:"provider_accepted",delivery_state:"provider_accepted",profile:"siftwire",request_digest:"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",provider:"resend",provider_message_id:"email-1",provider_accepted_at:"2026-08-11T12:00:00Z",replayed:false}'
 EOF
-chmod +x "$temp/bin/pi" "$temp/bin/siftwire" "$temp/bin/mailgate"
+chmod +x "$temp/bin/agent-run" "$temp/bin/siftwire" "$temp/bin/mailgate"
 
 expect_status() {
   local actual expected="$1"

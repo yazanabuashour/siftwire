@@ -428,7 +428,7 @@ case "${1:-}" in
     ;;
 esac
 
-for command in jq pi realpath; do
+for command in jq agent-run realpath; do
   require_command "$command"
 done
 [[ -r $render_prompt ]] || {
@@ -569,7 +569,7 @@ else
     # The foreground child must exit before its output can authorize work.
     (
       cd -- "$(dirname -- "$render_prompt")" || exit
-      exec pi -p --approve "$prompt"
+      exec agent-run --tier default "$prompt"
     ) >"$run_dir/selector.$try.log" 2>"$run_dir/selector.$try.stderr" || {
       printf 'siftwire automation: selector failed; logs: %s\n' "$run_dir" >&2
       exit 1

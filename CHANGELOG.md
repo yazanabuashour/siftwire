@@ -2,6 +2,10 @@
 
 Public release notes are mirrored in `docs/release-notes/`.
 
+## v0.16.7
+
+- Run selection through the host's `agent-run` command instead of `pi`, and move the default state root to `~/.local/state/automations/siftwire`. [Release notes](https://github.com/yazanabuashour/siftwire/releases/tag/v0.16.7) describe the upgrade.
+
 ## v0.16.6
 
 - Suppress previously delivered optional forum URLs and known GLP1Forum and MESO-Rx permalink variants.

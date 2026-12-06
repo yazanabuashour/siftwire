@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 umask 077
 
-state_root="${SIFTWIRE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pi-automations/siftwire}"
+state_root="${SIFTWIRE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/automations/siftwire}"
 run_root="${SIFTWIRE_RUN_ROOT:-$state_root/runs}"
 database_path="${SIFTWIRE_DATABASE_PATH:-${XDG_DATA_HOME:-$HOME/.local/share}/siftwire/siftwire.sqlite}"
 siftwire_bin="${SIFTWIRE_BIN:-siftwire}"
@@ -569,7 +569,7 @@ else
     # The foreground child must exit before its output can authorize work.
     (
       cd -- "$(dirname -- "$render_prompt")" || exit
-      exec agent-run --tier default "$prompt"
+      exec agent-run "$prompt"
     ) >"$run_dir/selector.$try.log" 2>"$run_dir/selector.$try.stderr" || {
       printf 'siftwire automation: selector failed; logs: %s\n' "$run_dir" >&2
       exit 1

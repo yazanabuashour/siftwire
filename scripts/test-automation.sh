@@ -88,12 +88,12 @@ cat >"$temp/bin/agent-run" <<'EOF'
 set -Eeuo pipefail
 [[ -z ${SIFTWIRE_NOTES_TOKEN_FILE+x} && -z ${SIFTWIRE_NOTES_API_URL+x} ]] || exit 1
 [[ $PWD == "$HOME/.local/share/siftwire/automation/"* ]]
-[[ $# == 3 && $1 == --tier && $2 == default ]]
-prompt_snapshot="${3#Read and follow }"
+[[ $# == 1 ]]
+prompt_snapshot="${1#Read and follow }"
 prompt_snapshot="${prompt_snapshot%. Read the editorial projection at *}"
-selector_input="${3#*Read the editorial projection at }"
+selector_input="${1#*Read the editorial projection at }"
 selector_input="${selector_input%. Write the selection JSON to *}"
-attempt_file="${3##*Write the selection JSON to }"
+attempt_file="${1##*Write the selection JSON to }"
 attempt_file="${attempt_file%.}"
 [[ $selector_input == /* && $attempt_file == /* ]]
 [[ -f $selector_input && $(stat -c %a "$selector_input") == 600 ]]
@@ -244,7 +244,7 @@ case "$(jq -r .action <<<"$request")" in
       .schema_version == "siftwire-active-job/v2"
       and .brief.run_id == $request.run_id
       and .candidate_indexes == $request.candidate_indexes
-    ' "${SIFTWIRE_STATE_DIR:-$HOME/.local/state/pi-automations/siftwire}/active-job.json" >/dev/null || exit 1
+    ' "${SIFTWIRE_STATE_DIR:-$HOME/.local/state/automations/siftwire}/active-job.json" >/dev/null || exit 1
     if [[ $(jq -r .run_id <<<"$request") == brief-run-1 ]]; then
       jq -e --slurpfile full "$TEST_BRIEF_CAPTURE" '.brief == $full[0]' \
         "$SIFTWIRE_STATE_DIR/active-job.json" >/dev/null || exit 1
@@ -779,7 +779,7 @@ env HOME="$temp/home" XDG_STATE_HOME="$temp/home/.local/state" XDG_DATA_HOME="$t
   TEST_BRIEF_MODE=no_reply \
   "$runner" >/dev/null
 jq -e '.run_id == "brief-run-2" and .action == "confirm_delivery" and .delivery_plan_id == "plan-brief-run-2"' "$temp/delivery-direct.json" >/dev/null
-test -f "$temp/home/.local/state/pi-automations/siftwire/outbox/sent/$(printf '%s' brief-run-2 | sha256sum | cut -d' ' -f1).json"
+test -f "$temp/home/.local/state/automations/siftwire/outbox/sent/$(printf '%s' brief-run-2 | sha256sum | cut -d' ' -f1).json"
 
 mkdir -p "$temp/state-retry-budget" "$temp/run-retry-budget"
 export TEST_DELIVERY_REQUEST="$temp/delivery-budget.json"

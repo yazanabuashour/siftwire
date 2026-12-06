@@ -1,6 +1,6 @@
 [package]
 name = "siftwire"
-version = "0.16.6"
+version = "0.16.7"
 edition.workspace = true
 rust-version.workspace = true
 description = "Local-first brief runtime for agents"

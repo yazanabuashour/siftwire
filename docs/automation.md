@@ -1,7 +1,7 @@
 # Operate the automation
 
 `siftwire automation` runs one scheduled brief end to end: collect, select with
-Pi, prepare, send through Mailgate, and confirm. The launcher and selector prompt
+an agent, prepare, send through Mailgate, and confirm. The launcher and selector prompt
 ship inside the binary, so they change only with a release. This guide covers
 operation and recovery on the host that runs it. The
 [runner contract](runner-contract.md) defines the actions the launcher calls.
@@ -11,14 +11,15 @@ profile, and failure notifications. SiftWire does not install any of them.
 
 ## Requirements
 
-The launcher needs Linux with GNU coreutils, `bash`, `jq`, `flock`, `pi`, and
-`mailgate` on `PATH`, and a Mailgate profile named `siftwire`.
+The launcher needs Linux with GNU coreutils, `bash`, `jq`, `flock`, `agent-run`,
+and `mailgate` on `PATH`, and a Mailgate profile named `siftwire`.
 It admits a stable SiftWire release that reports `siftwire-runner/v6` with
 `prepared-delivery/v1` and `current-news/v1`. The declared contract decides, not
 a version floor. These checks run before any durable attempt starts.
 
-The launcher runs `pi -p --approve "<prompt>"` with stock defaults. The plain-text
-prompt names the instruction, input, and per-attempt output paths. Selection
+The launcher runs `agent-run "<prompt>"`. The host's `agent-run` command
+chooses the agent harness and model and must let the agent write the attempt
+file without permission prompts. The plain-text prompt names the instruction, input, and per-attempt output paths. Selection
 requires a successful child exit and a result file that passes SiftWire's
 selection validator; stdout and stderr are human diagnostics only. Use a
 [replay](#replay-selection) to check selection after a harness upgrade.
@@ -28,7 +29,7 @@ selection validator; stdout and stderr are human diagnostics only. Use a
 | Item                         | Location                                                                 |
 | ---------------------------- | ------------------------------------------------------------------------ |
 | Database                     | `SIFTWIRE_DATABASE_PATH`, or the [default](runner-contract.md#storage-selection) |
-| State root                   | `${XDG_STATE_HOME:-$HOME/.local/state}/pi-automations/siftwire`          |
+| State root                   | `${XDG_STATE_HOME:-$HOME/.local/state}/automations/siftwire`          |
 | Runs, outbox, and journals   | `runs/`, `outbox/`, `active-job.json`, and `run-brief-*` in the state root |
 | Installed prompt, per release | `${XDG_DATA_HOME:-$HOME/.local/share}/siftwire/automation/VERSION/`      |
 
@@ -46,15 +47,14 @@ Each variable below is optional.
 | `MAILGATE_BIN`                                            | Change the email transport command.                    |
 | `SIFTWIRE_NOTES_*`                                        | [Publish to Notes](#publish-to-notes).                 |
 
-Pi runs from the embedded prompt's private directory with `--approve` for that
-directory only. Do not load the full SiftWire skill into selection; ordinary
+The agent runs from the embedded prompt's private directory. Do not load the full SiftWire skill into selection; ordinary
 research skills stay available.
 
 The embedded prompt holds the selection contract and general editorial rules.
 Your interests are configuration: store them with `set_brief_options`
 `reader_priorities`, and the selector receives them with each run's candidates.
 
-The launcher removes Resend credentials before starting SiftWire or Pi.
+The launcher removes Resend credentials before starting SiftWire or the agent.
 Mailgate loads the Resend key in its own process.
 
 ## Understand what can retry
@@ -62,7 +62,7 @@ Mailgate loads the Resend key in its own process.
 - **Collection:** `run_brief` is not retry-safe. `run-brief-attempt.json` marks
   an invocation in progress. If a run ends without a usable result, the next run
   refuses to collect until you reconcile that marker.
-- **Selection:** No candidates or zero optional capacity skips Pi and records an
+- **Selection:** No candidates or zero optional capacity skips the agent and records an
   empty selection with its reason. `active-job.json` saves the brief and later the chosen indexes,
   so the next run resumes without collecting. An invalid selection retries up to
   three times in one run, retaining every raw attempt file. A nonzero child exit
@@ -210,8 +210,8 @@ exist. Only the selection JSON goes to stdout. To replay unreleased launcher or
 prompt changes, use a checkout build such as `target/release/siftwire`.
 
 Replay never invokes the SiftWire runner or Mailgate, and it
-creates no state. It uses the current prompt, model, and Pi tools, so it cannot
-recreate a past judgment. Pi tools stay available: replay avoids delivery, but it
+creates no state. It uses the current prompt, model, and agent tools, so it cannot
+recreate a past judgment. Agent tools stay available: replay avoids delivery, but it
 is not a sandbox.
 
 ## Upgrade
@@ -225,7 +225,7 @@ them.
    set -euo pipefail
    systemctl --user stop siftwire.timer siftwire.service
 
-   state_root="${XDG_STATE_HOME:-$HOME/.local/state}/pi-automations/siftwire"
+   state_root="${XDG_STATE_HOME:-$HOME/.local/state}/automations/siftwire"
    test ! -e "$state_root/active-job.json" && test ! -L "$state_root/active-job.json"
    test ! -e "$state_root/run-brief-attempt.json" && test ! -L "$state_root/run-brief-attempt.json"
    pending="$state_root/outbox/pending"
@@ -268,7 +268,7 @@ them.
      "$HOME/.local/share/siftwire/skills/siftwire/SKILL.md"
    ```
 
-   Load it explicitly for full runner tasks with `pi --skill PATH`. The selector
+   Load it explicitly for full runner tasks. The selector
    does not use it.
 
 4. Start one run, then restart the schedule:
@@ -322,7 +322,7 @@ scripts/eval-sports-selection.sh PROMPT NEW_OUTPUT_DIRECTORY
 ```
 
 It offers 59 stream promotions, nine routine stories, three major developments,
-and two items without demonstrated impact, and it passes only when Pi selects the
+and two items without demonstrated impact, and it passes only when the agent selects the
 three. The embedded prompt does not set that limit, so use your own. The evaluation
 uses the real model, so it costs money and its judgment varies. It appends a
 fixture-only instruction to a private copy of the prompt, which means it tests

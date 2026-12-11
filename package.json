@@ -14,12 +14,14 @@
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.6.0",
-    "@oxlint/plugins": "1.94.0",
+    "@oxlint/plugins": "1.96.0",
     "@types/node": "^26.6.6",
+    "@yazanabuashour/oxlint-config": "https://github.com/yazanabuashour/typescript-lint-policy/archive/f502c08781fbdf6e01be48efd8bff37530db5bd9.tar.gz",
+    "@yazanabuashour/tsconfig": "https://github.com/yazanabuashour/typescript-config-policy/archive/62578c2ad1f03c963ed772b1e8e63061c1475b6f.tar.gz",
     "bun-types": "^1.4.5",
-    "oxfmt": "0.79.0",
-    "oxlint": "1.94.0",
-    "oxlint-tsgolint": "7.0.2007",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "oxlint-tsgolint": "7.0.2009",
     "typescript": "7.0.2",
     "zod": "4.6.7"
   },

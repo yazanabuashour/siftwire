@@ -5,7 +5,6 @@
   "sortImports": true,
   "sortPackageJson": false,
   "ignorePatterns": [
-    "tools/typescript-lint-policy/**",
     "target/**",
     "node_modules/**",
     "receipts/**",

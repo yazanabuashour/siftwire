@@ -13,9 +13,10 @@ mise exec -- bun install --frozen-lockfile
 
 Run commands below from the repository root. The
 [repository map](AGENTS.md#code-and-architecture) identifies module owners.
-Evaluator TypeScript uses the checked-in compiler and lint policies under
-`tools/`. Update those snapshots with their producer's export command, not by
-editing generated code. Each snapshot's README describes the update procedure.
+Evaluator TypeScript uses `@yazanabuashour/tsconfig` and
+`@yazanabuashour/oxlint-config`, pinned by full commit archive URL in
+`package.json`. To update either policy, change its pinned commit URL, match the
+exact Oxlint peer versions from `typescript-lint-policy`, and refresh `bun.lock`.
 
 Oxlint and TypeScript discover the same root `tsconfig.json`. It keeps
 `skipLibCheck` because Pi and gaxios declarations conflict with the selected

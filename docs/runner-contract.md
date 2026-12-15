@@ -270,7 +270,9 @@ freshness from current configuration.
 
 Optional candidate `summary` values are publisher-provided feed summaries for
 editorial research, not verified article contents or prepared delivery prose.
-They may contain publisher markup. The runner omits absent summaries.
+Feed summaries are normalized to plain text (HTML tags stripped, Google News
+wrapper summaries dropped, and text capped at 240 characters). The runner omits
+absent summaries.
 
 `health_footnote` lists current failed checks and empty optional news feeds as
 well as health transitions. A successful empty feed does not establish an
@@ -371,7 +373,9 @@ spam signals, not a general classifier or publisher verification. Normal match
 reporting and news about streaming remain eligible for editorial judgment.
 
 Exclusions appear in `suppressed` and durable archive dropped rows with reasons
-`promotional_livestream`, `sports_watch_guide`, or `embedded_loader_url`. Publication-window counts
+`promotional_livestream`, `sports_watch_guide`, `embedded_loader_url`, or
+`source_candidate_cap` (when a source exceeds the per-source candidate cap of 15
+for sports or 30 for other sections, retaining the newest items). Publication-window counts
 still describe date eligibility before admission. Required feeds, structured
 sports schedules, stored delivery plans, and their replay are unchanged.
 

@@ -547,7 +547,8 @@ else
   jq -c '
     def editorial_item:
       with_entries(select(.key | IN("title", "summary", "url", "source_key", "source_label",
-        "kind", "section", "threshold", "priority_rank", "published_at", "outlet")));
+        "kind", "section", "threshold", "priority_rank", "published_at", "outlet")))
+      | if ((.summary // "") | contains("news.google.com/rss/articles/")) then del(.summary) else . end;
     with_entries(select(.key | IN("runner_protocol", "capabilities", "run_id", "candidate_slots",
       "must_include", "candidates", "sports_updates", "previous_briefs", "recent_sent", "health_footnote",
       "reader_priorities")))

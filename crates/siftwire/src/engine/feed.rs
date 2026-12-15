@@ -74,7 +74,7 @@ fn fetched_item(entry: &Entry, raw_date: Option<&str>, current_news: bool) -> Op
         summary: entry
             .summary
             .as_ref()
-            .map_or_else(String::new, |summary| clean_text(&summary.content)),
+            .map_or_else(String::new, |summary| clean_summary(&summary.content)),
         url,
         published_at,
         identity,
@@ -365,10 +365,58 @@ fn xml_text(value: &str, tags: &Regex) -> String {
         return clean_text(cdata);
     }
     let without_tags = tags.replace_all(trimmed, " ");
-    clean_text(&decode_xml_entities(&without_tags))
+    clean_text(&decode_entities(&without_tags, false))
 }
 
-fn decode_xml_entities(value: &str) -> String {
+const SUMMARY_MAX_CHARS: usize = 240;
+
+fn clean_summary(raw: &str) -> String {
+    if raw.contains("news.google.com/rss/articles/") {
+        return String::new();
+    }
+    let stripped = strip_html_tags(raw);
+    let decoded = decode_entities(&stripped, true);
+    let cleaned = clean_text(&decoded);
+    truncate_chars(&cleaned, SUMMARY_MAX_CHARS)
+}
+
+fn strip_html_tags(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '<'
+            && chars
+                .peek()
+                .is_some_and(|next| next.is_ascii_alphabetic() || matches!(*next, '/' | '!'))
+        {
+            let mut closed = false;
+            for skipped in chars.by_ref() {
+                if skipped == '>' {
+                    closed = true;
+                    break;
+                }
+            }
+            if closed {
+                output.push(' ');
+            }
+            continue;
+        }
+        output.push(character);
+    }
+    output
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = value.chars().take(keep).collect();
+    let trimmed = prefix.trim_end();
+    format!("{trimmed}...")
+}
+
+fn decode_entities(value: &str, allow_html: bool) -> String {
     let mut decoded = String::with_capacity(value.len());
     let mut characters = value.chars();
     while let Some(character) = characters.next() {
@@ -379,6 +427,12 @@ fn decode_xml_entities(value: &str) -> String {
         let mut reference = String::new();
         let mut terminated = false;
         for candidate in characters.by_ref() {
+            if candidate == '&' {
+                decoded.push('&');
+                decoded.push_str(&reference);
+                reference.clear();
+                continue;
+            }
             if candidate == ';' {
                 terminated = true;
                 break;
@@ -386,7 +440,7 @@ fn decode_xml_entities(value: &str) -> String {
             reference.push(candidate);
         }
         if terminated {
-            if let Some(replacement) = decode_xml_reference(&reference) {
+            if let Some(replacement) = decode_reference(&reference, allow_html) {
                 decoded.push(replacement);
             } else {
                 decoded.push('&');
@@ -401,7 +455,20 @@ fn decode_xml_entities(value: &str) -> String {
     decoded
 }
 
-fn decode_xml_reference(reference: &str) -> Option<char> {
+fn decode_reference(reference: &str, allow_html: bool) -> Option<char> {
+    if allow_html {
+        match reference {
+            "nbsp" => return Some(' '),
+            "mdash" => return Some('—'),
+            "ndash" => return Some('–'),
+            "rsquo" => return Some('’'),
+            "lsquo" => return Some('‘'),
+            "rdquo" => return Some('”'),
+            "ldquo" => return Some('“'),
+            "hellip" => return Some('…'),
+            _ => {}
+        }
+    }
     let code = match reference {
         "lt" => return Some('<'),
         "gt" => return Some('>'),

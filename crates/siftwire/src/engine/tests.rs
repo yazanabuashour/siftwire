@@ -868,6 +868,93 @@ fn current_news_atom_requires_publication_while_required_keeps_updated() -> Resu
     Ok(())
 }
 
+#[test]
+fn summaries_drop_google_news_wrappers_strip_html_and_cap_length() -> Result<()> {
+    let feed = Source {
+        threshold: "always".to_owned(),
+        ..source("feed")
+    };
+    let long_body = "word ".repeat(60);
+    let xml = format!(
+        r##"<?xml version="1.0"?><rss version="2.0"><channel>
+        <item><title>Wrapper</title><guid>g1</guid><description>&lt;a href="https://news.google.com/rss/articles/CBMi123"&gt;Wrapper&lt;/a&gt;&amp;nbsp;&lt;font color="#6f6f6f"&gt;Wire&lt;/font&gt;</description></item>
+        <item><title>Cluster</title><guid>g2</guid><description>&lt;ol&gt;&lt;li&gt;&lt;a href="https://news.google.com/rss/articles/CBMi456"&gt;Cluster&lt;/a&gt;&lt;/li&gt;&lt;/ol&gt;</description></item>
+        <item><title>Html</title><guid>g3</guid><description>AT&amp;T&amp;nbsp;note&lt;br&gt;2 &lt; 3 &amp;mdash; {long_body}</description></item>
+        </channel></rss>"##
+    );
+    let items = parse_feed(&feed, xml.as_bytes())?;
+    assert_eq!(items.len(), 3, "expected all three items");
+    assert!(
+        items.first().context("wrapper")?.summary.is_empty(),
+        "Google News wrapper summary was not dropped"
+    );
+    assert!(
+        items.get(1).context("cluster")?.summary.is_empty(),
+        "Google News cluster summary was not dropped"
+    );
+    let html_summary = &items.get(2).context("html")?.summary;
+    assert!(
+        html_summary.starts_with("AT&T note 2 < 3 — word "),
+        "HTML stripping or entity decoding failed: {html_summary}"
+    );
+    assert!(
+        html_summary.ends_with("...") && html_summary.chars().count() <= 240,
+        "summary length cap failed: len={}",
+        html_summary.chars().count()
+    );
+    Ok(())
+}
+
+#[test]
+fn cap_candidates_per_source_limits_sports_and_general_feeds() {
+    let mut items = Vec::new();
+    for index in 0_u8..20 {
+        // Older headlines sort earlier alphabetically (A..T) while newer ones sort later (Z..).
+        let (title, published_at) = if index < 5 {
+            (
+                format!("A older sports {index:02}"),
+                format!("2026-04-23T01:{index:02}:00Z"),
+            )
+        } else {
+            (
+                format!("Z newer sports {index:02}"),
+                format!("2026-04-23T10:{index:02}:00Z"),
+            )
+        };
+        items.push(crate::contract::BriefItem {
+            source_key: "team_news".to_owned(),
+            section: "sports".to_owned(),
+            title,
+            published_at,
+            ..crate::contract::BriefItem::default()
+        });
+    }
+    for index in 0_u8..35 {
+        items.push(crate::contract::BriefItem {
+            source_key: "world".to_owned(),
+            section: "world".to_owned(),
+            title: format!("World {index:02}"),
+            published_at: format!("2026-04-23T11:{index:02}:00Z"),
+            ..crate::contract::BriefItem::default()
+        });
+    }
+    let (kept, suppressed) = super::cap_candidates_per_source(items);
+    assert_eq!(kept.len(), 45, "expected 15 sports + 30 world candidates");
+    assert_eq!(suppressed.len(), 10, "expected 5 sports + 5 world capped");
+    assert!(
+        kept.iter()
+            .filter(|item| item.source_key == "team_news")
+            .all(|item| item.title.starts_with("Z newer")),
+        "per-source cap dropped newer sports headlines in favor of alphabetically earlier older ones"
+    );
+    assert!(
+        suppressed
+            .iter()
+            .all(|item| item.reason == "source_candidate_cap"),
+        "unexpected suppression reason"
+    );
+}
+
 fn fetch_log(source_key: &str, status: &str, error: &str) -> FetchLog {
     FetchLog {
         source_key: source_key.to_owned(),

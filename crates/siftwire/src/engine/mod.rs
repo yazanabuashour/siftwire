@@ -13,7 +13,7 @@ mod recent;
 mod schedule;
 mod selection;
 
-pub use dedup::{CollectedItem, classify};
+pub use dedup::{CollectedItem, cap_candidates_per_source, classify};
 pub use fetcher::Fetcher;
 pub use forum::suppress_delivered_forum_threads;
 pub use health::{

@@ -13,9 +13,10 @@ use crate::contract::{
 use crate::domain::{OUTLET_POLICY_BLOCK, Source};
 use crate::engine::{
     CURRENT_NEWS_HOURS, FetchOutput, Fetcher, RecentSuppression, SportsOptions,
-    add_recurring_failure_warnings, brief_summary, build_health_footnote, classify,
-    enabled_source_keys, prepare_sports_updates, process_source, render_sports_section,
-    suppress_delivered_forum_threads, suppress_recent_candidates,
+    add_recurring_failure_warnings, brief_summary, build_health_footnote,
+    cap_candidates_per_source, classify, enabled_source_keys, prepare_sports_updates,
+    process_source, render_sports_section, suppress_delivered_forum_threads,
+    suppress_recent_candidates,
 };
 use crate::storage::RUN_ITEM_ANNOTATION;
 use crate::storage::{
@@ -70,13 +71,16 @@ fn run(paths: Paths, store: &Store, dry_run: bool) -> Result<BriefResult> {
     let mut classified = classify(std::mem::take(&mut accumulator.collected));
     suppress_delivered_forum_threads(&mut classified, store)?;
     classified.dedupe_candidates();
-    let recent_result = suppress_recent_candidates(classified.candidates, &recent);
+    let mut recent_result = suppress_recent_candidates(classified.candidates, &recent);
+    let (candidates, capped) =
+        cap_candidates_per_source(std::mem::take(&mut recent_result.candidates));
+    classified.suppressed.extend(capped);
     let mut run_rows = if dry_run {
         Vec::new()
     } else {
         run_item_rows(
             &classified.must_include,
-            &recent_result.candidates,
+            &candidates,
             &recent_result,
             &classified.suppressed,
             &accumulator.suppressed_policy,
@@ -92,7 +96,6 @@ fn run(paths: Paths, store: &Store, dry_run: bool) -> Result<BriefResult> {
     let health_footnote = build_health_footnote(&health_delta, &accumulator.statuses);
     let sports_updates = prepare_sports_updates(std::mem::take(&mut accumulator.sports_updates));
     let sports_section = render_sports_section(&sports_updates, &options.sports.timezone);
-    let candidates = recent_result.candidates;
     accumulator
         .statuses
         .sort_by(|left, right| left.source_key.cmp(&right.source_key));

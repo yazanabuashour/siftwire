@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use feed_url::Url;
 
@@ -131,6 +132,41 @@ fn compare_dates(left: &str, right: &str) -> Ordering {
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
     }
+}
+
+const SPORTS_SOURCE_CANDIDATE_CAP: usize = 15;
+const DEFAULT_SOURCE_CANDIDATE_CAP: usize = 30;
+
+#[must_use]
+pub fn cap_candidates_per_source(
+    mut candidates: Vec<BriefItem>,
+) -> (Vec<BriefItem>, Vec<SuppressedItem>) {
+    candidates.sort_by(|left, right| {
+        left.priority_rank
+            .cmp(&right.priority_rank)
+            .then_with(|| compare_dates(&left.published_at, &right.published_at))
+            .then_with(|| left.source_key.cmp(&right.source_key))
+            .then_with(|| left.title.cmp(&right.title))
+    });
+    let mut kept = Vec::with_capacity(candidates.len());
+    let mut suppressed = Vec::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for item in candidates {
+        let cap = if item.section == "sports" {
+            SPORTS_SOURCE_CANDIDATE_CAP
+        } else {
+            DEFAULT_SOURCE_CANDIDATE_CAP
+        };
+        let seen = counts.entry(item.source_key.clone()).or_insert(0);
+        *seen = seen.saturating_add(1);
+        if *seen <= cap {
+            kept.push(item);
+        } else {
+            suppressed.push(suppressed_item(&item, "source_candidate_cap"));
+        }
+    }
+    sort_brief_items(&mut kept);
+    (kept, suppressed)
 }
 
 pub fn suppressed_item(item: &BriefItem, reason: &str) -> SuppressedItem {

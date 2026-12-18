@@ -501,13 +501,27 @@ fn sports_delivery_evidence_does_not_enter_normal_recent_suppression() -> Result
     Ok(())
 }
 
+fn warning_row(store: &Store, key: &str) -> Result<(i64, String, String, Option<String>)> {
+    store
+        .connection
+        .query_row(
+            "SELECT active, first_seen_at, last_seen_at, resolved_at \
+             FROM health_warning WHERE key_name = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .context("read health warning row")
+}
+
 #[test]
 fn health_delta_previews_persists_and_resolves_by_warning_key() -> Result<()> {
-    let (_temp, store) = test_store()?;
+    let (_temp, mut store) = test_store()?;
+    let at = |seconds: i64| super::format_timestamp(Timestamp::new(seconds, 0).unwrap_or_default());
     let first = BTreeMap::from([(
         "feed:a".to_owned(),
         "Feed `a` failed this run (timeout)".to_owned(),
     )]);
+    store.now = || Timestamp::new(1_700_000_001, 0).unwrap_or_default();
     let preview = store.health_delta(&first, false)?;
     assert_eq!(preview.new_warnings.len(), 1);
     assert_eq!(preview.resolved_warnings, Vec::<String>::new());
@@ -515,13 +529,25 @@ fn health_delta_previews_persists_and_resolves_by_warning_key() -> Result<()> {
         store.health_delta(&first, true)?.new_warnings,
         preview.new_warnings
     );
+    assert_eq!(
+        warning_row(&store, "feed:a")?,
+        (1, at(1_700_000_001), at(1_700_000_001), None),
+        "initial activation did not record warning timestamps"
+    );
+    store.now = || Timestamp::new(1_700_000_002, 0).unwrap_or_default();
     let unchanged = store.health_delta(&first, true)?;
     assert_eq!(unchanged.new_warnings, Vec::<String>::new());
     assert_eq!(unchanged.resolved_warnings, Vec::<String>::new());
+    assert_eq!(
+        warning_row(&store, "feed:a")?,
+        (1, at(1_700_000_001), at(1_700_000_002), None),
+        "continuous active warning did not preserve first_seen_at"
+    );
     let second = BTreeMap::from([(
         "feed:b".to_owned(),
         "Feed `b` failed this run (HTTP 502)".to_owned(),
     )]);
+    store.now = || Timestamp::new(1_700_000_003, 0).unwrap_or_default();
     let changed = store.health_delta(&second, true)?;
     assert_eq!(
         changed.new_warnings,
@@ -530,6 +556,26 @@ fn health_delta_previews_persists_and_resolves_by_warning_key() -> Result<()> {
     assert_eq!(
         changed.resolved_warnings,
         ["Feed `a` failed this run (timeout)"]
+    );
+    assert_eq!(
+        warning_row(&store, "feed:a")?,
+        (
+            0,
+            at(1_700_000_001),
+            at(1_700_000_003),
+            Some(at(1_700_000_003)),
+        ),
+        "resolved warning did not record resolved_at"
+    );
+    store.now = || Timestamp::new(1_700_000_004, 0).unwrap_or_default();
+    assert_eq!(
+        store.health_delta(&first, true)?.new_warnings,
+        ["Feed `a` failed this run (timeout)"]
+    );
+    assert_eq!(
+        warning_row(&store, "feed:a")?,
+        (1, at(1_700_000_004), at(1_700_000_004), None),
+        "reactivating a resolved warning did not reset first_seen_at"
     );
     Ok(())
 }

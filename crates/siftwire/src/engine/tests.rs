@@ -145,9 +145,23 @@ fn rss_and_atom_parsing_preserve_identity_and_raw_dates() -> Result<()> {
         bail!("non-feed XML was accepted");
     };
     assert!(
-        error.to_string().contains("parse feed XML"),
+        error.to_string().contains("parse feed XML") && !error.to_string().contains("HTML"),
         "feed diagnostic changed: {error}"
     );
+
+    for html in [
+        b"<html><head></head><body>interstitial</body></html>".as_slice(),
+        b"\xEF\xBB\xBF\n  <!DOCTYPE html><html lang=\"en\"></html>".as_slice(),
+    ] {
+        let Err(html_error) = parse_feed(&required, html) else {
+            bail!("HTML response was accepted as a feed");
+        };
+        assert_eq!(
+            html_error.to_string(),
+            "parse feed XML: received HTML instead of RSS/Atom",
+            "HTML feed diagnostic changed"
+        );
+    }
     Ok(())
 }
 

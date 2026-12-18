@@ -16,10 +16,13 @@ pub fn parse_feed(source: &Source, body: &[u8]) -> Result<Vec<FetchedItem>> {
         // Leave missing IDs empty so fetched_item applies the saved-marker fallback.
         .id_generator(|_, _, _| String::new())
         .build();
-    let feed = parser
-        .parse(body)
-        .map_err(anyhow::Error::new)
-        .context("parse feed XML")?;
+    let feed = parser.parse(body).with_context(|| {
+        if looks_like_html(body) {
+            "parse feed XML: received HTML instead of RSS/Atom"
+        } else {
+            "parse feed XML"
+        }
+    })?;
     if feed.feed_type == FeedType::JSON {
         bail!("parse feed XML: unsupported feed root \"json\"");
     }
@@ -498,4 +501,23 @@ const fn valid_xml_character(code: u32) -> bool {
 
 fn clean_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn looks_like_html(body: &[u8]) -> bool {
+    let trimmed = body
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(body)
+        .trim_ascii_start();
+    starts_with_html_marker(trimmed, b"<!doctype html")
+        || starts_with_html_marker(trimmed, b"<html")
+}
+
+fn starts_with_html_marker(body: &[u8], marker: &[u8]) -> bool {
+    body.split_at_checked(marker.len())
+        .is_some_and(|(prefix, rest)| {
+            prefix.eq_ignore_ascii_case(marker)
+                && rest
+                    .first()
+                    .is_none_or(|byte| matches!(byte, b'>' | b'/') || byte.is_ascii_whitespace())
+        })
 }

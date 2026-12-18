@@ -232,7 +232,11 @@ fn activate_warning(
             "INSERT INTO health_warning \
              (key_name, message, active, first_seen_at, last_seen_at) \
              VALUES (?1, ?2, 1, ?3, ?3) ON CONFLICT(key_name) DO UPDATE SET \
-             message = excluded.message, active = 1, last_seen_at = excluded.last_seen_at, \
+             message = excluded.message, \
+             first_seen_at = CASE WHEN health_warning.active = 0 \
+                 THEN excluded.first_seen_at ELSE health_warning.first_seen_at END, \
+             active = 1, \
+             last_seen_at = excluded.last_seen_at, \
              resolved_at = NULL",
             params![key, message, now],
         )

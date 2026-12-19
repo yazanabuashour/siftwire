@@ -316,7 +316,7 @@ fn write_result<T: Serialize>(result: &T, label: &str) -> ExitCode {
 }
 
 fn usage(stdout: bool) {
-    let text = "usage: siftwire <version|config|brief|runs|automation|notes>\n       siftwire config [--db path] < request.json\n       siftwire brief [--db path] < request.json\n       siftwire runs list [--delivered] [--before run_id] [--search text] [--limit N] [--json] [--db path]\n       siftwire runs show <run_id> [--candidates --dropped --selected] [--json] [--db path]\n       siftwire automation [--replay brief.json new_output_directory]\n       siftwire notes publish [--db path] < request.json";
+    let text = "usage: siftwire <version|config|brief|runs|automation|notes>\n       siftwire config [--db path] < request.json\n       siftwire brief [--db path] < request.json\n       siftwire runs list [--delivered] [--before run_id] [--search text] [--limit N] [--json] [--db path]\n       siftwire runs show <run_id> [--candidates --dropped --selected] [--json] [--db path]\n       siftwire automation [--replay [--prompt prompt_file] brief.json new_output_directory]\n       siftwire notes publish [--db path] < request.json";
     if stdout {
         println!("{text}");
     } else {

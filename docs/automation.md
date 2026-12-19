@@ -11,11 +11,10 @@ profile, and failure notifications. SiftWire does not install any of them.
 
 ## Requirements
 
-The launcher needs Linux with GNU coreutils, `bash`, `jq`, `flock`, `agent-run`,
-and `mailgate` on `PATH`, and a Mailgate profile named `siftwire`.
-It admits a stable SiftWire release that reports `siftwire-runner/v6` with
-`prepared-delivery/v1` and `current-news/v1`. The declared contract decides, not
-a version floor. These checks run before any durable attempt starts.
+`siftwire automation` runs collection, delivery preparation and confirmation, and
+Notes publication directly in-process. It needs `agent-run` and `mailgate` on
+`PATH`, and a Mailgate profile named `siftwire`. These checks run before any
+durable attempt starts.
 
 The launcher runs `agent-run "<prompt>"`. The host's `agent-run` command
 chooses the agent harness and model and must let the agent write the attempt
@@ -40,12 +39,11 @@ the outbox, and recovery records.
 
 Each variable below is optional.
 
-| Variable                                                  | Effect                                                 |
-| --------------------------------------------------------- | ------------------------------------------------------ |
-| `SIFTWIRE_STATE_DIR`, `SIFTWIRE_RUN_ROOT`                 | Move the state root or the run directories.            |
-| `SIFTWIRE_BIN`                                            | Run another binary. The default is the binary started. |
-| `MAILGATE_BIN`                                            | Change the email transport command.                    |
-| `SIFTWIRE_NOTES_*`                                        | [Publish to Notes](#publish-to-notes).                 |
+| Variable                                  | Effect                                      |
+| ----------------------------------------- | ------------------------------------------- |
+| `SIFTWIRE_STATE_DIR`, `SIFTWIRE_RUN_ROOT` | Move the state root or the run directories. |
+| `MAILGATE_BIN`                            | Change the email transport command.         |
+| `SIFTWIRE_NOTES_*`                        | [Publish to Notes](#publish-to-notes).      |
 
 The agent runs from the embedded prompt's private directory. Do not load the full SiftWire skill into selection; ordinary
 research skills stay available.
@@ -54,8 +52,9 @@ The embedded prompt holds the selection contract and general editorial rules.
 Your interests are configuration: store them with `set_brief_options`
 `reader_priorities`, and the selector receives them with each run's candidates.
 
-The launcher removes Resend credentials before starting SiftWire or the agent.
-Mailgate loads the Resend key in its own process.
+The automation runner strips Resend credentials and `SIFTWIRE_NOTES_*` variables
+from child processes (`agent-run` and `mailgate`). Mailgate loads the Resend key
+in its own process.
 
 ## Understand what can retry
 
@@ -93,9 +92,9 @@ turns it on, and a missing or invalid value then fails visibly.
 | `SIFTWIRE_NOTES_TOKEN_FILE` | A regular file with mode 600 that holds one Notes bearer token.          |
 | `SIFTWIRE_NOTES_START_DATE` | First reporting date to publish, as `YYYY-MM-DD`. Older briefs are never sent. |
 
-The launcher removes these variables before it starts other processes and passes
-the token file's path to `siftwire notes publish` on stdin. The token stays out
-of arguments, the environment, logs, and run evidence.
+The automation runner strips these variables from child processes (`agent-run`
+and `mailgate`) and runs Notes publication in-process. The token stays out of
+arguments, child environments, logs, and run evidence.
 
 To turn publication off, remove the variables. Published content stays.
 
@@ -204,7 +203,7 @@ local and holds counts and identifiers, not story content. Recording errors and
 Replay runs selection against a saved brief without collecting or delivering:
 
 ```bash
-siftwire automation --replay BRIEF_JSON NEW_OUTPUT_DIRECTORY
+siftwire automation --replay [--prompt PROMPT_FILE] BRIEF_JSON NEW_OUTPUT_DIRECTORY
 ```
 
 Use a run's `brief.json`, not its projection. The output directory must not

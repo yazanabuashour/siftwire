@@ -23,7 +23,7 @@ use tempfile::TempDir;
 
 use super::{invoke, invoke_json, text};
 
-const TOKEN: &str = "fixture-notes-token";
+pub const TOKEN: &str = "fixture-notes-token";
 const PAGE_CHARACTERS: usize = 16_000;
 const INDEX: &str = "technology/daily-briefs.md";
 
@@ -37,13 +37,13 @@ struct Vault {
 }
 
 /// Enforces the path, compare-and-swap, atomic-save, and paging rules of Notes.
-struct FakeNotes {
+pub struct FakeNotes {
     url: String,
     vault: Arc<Mutex<Vault>>,
 }
 
 impl FakeNotes {
-    fn start() -> Result<Self> {
+    pub fn start() -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
         let vault = Arc::new(Mutex::new(Vault::default()));
@@ -56,6 +56,18 @@ impl FakeNotes {
             }
         }));
         Ok(Self { url, vault })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn set_fail_next_read(&self, value: bool) {
+        self.vault().fail_next_read = value;
+    }
+
+    pub fn commits(&self) -> usize {
+        self.vault().commits
     }
 
     fn vault(&self) -> MutexGuard<'_, Vault> {
@@ -345,7 +357,7 @@ impl Fixture {
     }
 }
 
-fn sha256(text: &str) -> String {
+pub fn sha256(text: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     let mut hex = String::new();
     for byte in digest.as_ref() {

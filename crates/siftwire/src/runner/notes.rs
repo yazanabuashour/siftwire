@@ -28,29 +28,29 @@ const USAGE: &str = "usage: siftwire notes publish [--db path] < request.json";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    api_url: String,
-    public_url: String,
-    token_file: String,
-    start_date: String,
+pub(super) struct Request {
+    pub api_url: String,
+    pub public_url: String,
+    pub token_file: String,
+    pub start_date: String,
 }
 
 #[derive(Serialize)]
-struct Receipt {
-    edition_id: String,
-    run_id: String,
-    url: String,
-    html_sha256: String,
-    notes_commit: String,
+pub(super) struct Receipt {
+    pub edition_id: String,
+    pub run_id: String,
+    pub url: String,
+    pub html_sha256: String,
+    pub notes_commit: String,
 }
 
 #[derive(Serialize)]
-struct Report {
-    schema_version: &'static str,
-    published: Vec<Receipt>,
-    already_published: usize,
-    pending: Vec<String>,
-    error: String,
+pub(super) struct Report {
+    pub schema_version: &'static str,
+    pub published: Vec<Receipt>,
+    pub already_published: usize,
+    pub pending: Vec<String>,
+    pub error: String,
 }
 
 struct Target {
@@ -100,7 +100,7 @@ pub fn run(arguments: &[String]) -> ExitCode {
     }
 }
 
-fn publish(store: &Store, request: &Request) -> Result<Report> {
+pub(super) fn publish(store: &Store, request: &Request) -> Result<Report> {
     let api_url = base_url("api_url", &request.api_url)?;
     ensure_private_transport(&api_url)?;
     let target = Target {
@@ -301,7 +301,7 @@ fn read_token(path: &str) -> Result<String> {
     Ok(token.to_owned())
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(super) fn sha256_hex(text: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     let mut hex = String::new();
     for byte in digest.as_ref() {

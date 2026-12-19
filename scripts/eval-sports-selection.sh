@@ -46,9 +46,19 @@ cp -- "$prompt" "$output/selector-prompt.md"
 printf '\n%s\n' \
   'This is an offline synthetic editorial-classification evaluation. Candidate headlines and sports records are stipulated fictional facts for this evaluation only. Do not fetch the deliberately non-resolving .test URLs. Apply the normal spam, significance, novelty, and selection rules; source verification is not under test.' \
   >>"$output/selector-prompt.md"
-SIFTWIRE_RENDER_PROMPT="$output/selector-prompt.md" \
-  bash "$root/crates/siftwire/automation/run-siftwire-automation.sh" \
-  --replay "$output/brief.json" "$output/replay" >"$output/selection.json"
+if [[ -n ${SIFTWIRE_BIN:-} ]]; then
+  siftwire_bin="$SIFTWIRE_BIN"
+  [[ -x $siftwire_bin ]] || {
+    printf 'SIFTWIRE_BIN is not executable: %s\n' "$siftwire_bin" >&2
+    exit 2
+  }
+elif [[ -x $root/target/release/siftwire ]]; then
+  siftwire_bin="$root/target/release/siftwire"
+else
+  siftwire_bin=siftwire
+fi
+"$siftwire_bin" automation --replay --prompt "$output/selector-prompt.md" \
+  "$output/brief.json" "$output/replay" >"$output/selection.json"
 jq -e '.candidate_indexes | sort == [68,69,70]' "$output/selection.json" >/dev/null || {
   printf 'FAIL: expected only candidates 68, 69, and 70; inspect %s\n' "$output" >&2
   exit 1

@@ -15,9 +15,11 @@ real callers.
 
 ### The process protocol is the reusable boundary
 
-The supported building block is the one-shot `siftwire config|brief` JSON
-process protocol. The skill, automation launcher, and production eval harness all
-use this boundary. No production caller imports Rust modules.
+The supported building block for external consumers is the one-shot
+`siftwire config|brief` JSON process protocol. The skill and production eval
+harness use this boundary; `siftwire automation` orchestrates scheduled briefs
+natively inside the private `siftwire` binary. No external production caller
+imports Rust modules.
 
 Keep `crates/siftwire/src/runner/`, `crates/siftwire/src/engine/`, and
 `crates/siftwire/src/storage/` private. A public Rust library, alternate store,

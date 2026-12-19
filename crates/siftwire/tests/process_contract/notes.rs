@@ -358,7 +358,7 @@ impl Fixture {
 }
 
 pub fn sha256(text: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
     let mut hex = String::new();
     for byte in digest.as_ref() {
         let _ignored = write!(hex, "{byte:02x}");

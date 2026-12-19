@@ -1183,6 +1183,7 @@ name = "siftwire"
 version = "0.16.7"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "email-ui",
  "feed-rs",
  "fs2",
@@ -1191,7 +1192,6 @@ dependencies = [
  "path-clean",
  "quick-xml",
  "regex",
- "ring",
  "rusqlite",
  "rustix",
  "serde",

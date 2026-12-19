@@ -172,28 +172,6 @@ mod tests {
     use crate::storage::{RunDeliveryContext, RunItemRow};
     use jiff::tz::TimeZone;
 
-    fn expected_html(frozen: &str) -> String {
-        frozen
-            .replace("New versions</h2>", "Releases</h2>")
-            .replace("1 story, 1 release, 2 sports updates.", "1 release, 1 news story, 2 sports updates.")
-            .replace("2 stories, 2 releases, 1 sports update.", "2 releases, 2 news stories, 1 sports update.")
-            .replace("0 stories, 0 releases, 0 sports updates.", "No updates.")
-            .replace("0 stories, 0 releases, 1 sports update.", "1 sports update.")
-            .replace(
-                "  .date-cell { width:45px !important; }",
-                "  .date-cell { width:45px !important; }\n  .header-cell { display:block !important; width:100% !important; }\n  .header-meta { padding-top:8px !important; text-align:left !important; }",
-            )
-            .replace("<td valign=\"top\"><div style=\"font-family:Georgia", "<td class=\"header-cell\" valign=\"top\"><div style=\"font-family:Georgia")
-            .replace(
-                "<td align=\"right\" valign=\"top\" style=\"font-size:11px;line-height:15px;color:#a14200;\">",
-                "<td class=\"header-cell header-meta\" align=\"right\" valign=\"top\" style=\"font-size:11px;line-height:15px;color:#a14200;\">",
-            )
-            .replace(
-                "</div>\n</td><td valign=\"middle\" style=\"padding:9px 10px;",
-                "</div>\n</td><td colspan=\"2\" valign=\"middle\" style=\"padding:9px 10px;",
-            )
-    }
-
     #[test]
     fn news_eyebrow_does_not_repeat_the_publisher_in_the_title() {
         let item = RunItemRow {
@@ -255,7 +233,7 @@ mod tests {
         )?;
         assert_eq!(
             evening,
-            expected_html(include_str!("../../tests/fixtures/email/rich-evening.html"))
+            include_str!("../../tests/fixtures/email/rich-evening.html")
         );
         Ok(())
     }
@@ -320,9 +298,7 @@ mod tests {
         )?;
         assert_eq!(
             morning,
-            expected_html(include_str!(
-                "../../tests/fixtures/email/morning-escaped-images.html"
-            ))
+            include_str!("../../tests/fixtures/email/morning-escaped-images.html")
         );
         let empty_context = RunDeliveryContext {
             sports_timezone: "UTC".to_owned(),
@@ -333,7 +309,7 @@ mod tests {
         let empty = render(&[], &empty_context, "2026-01-01T12:00:00Z", &TimeZone::UTC)?;
         assert_eq!(
             empty,
-            expected_html(include_str!("../../tests/fixtures/email/empty-noon.html"))
+            include_str!("../../tests/fixtures/email/empty-noon.html")
         );
         let mut unknown_context = empty_context;
         unknown_context.sports_updates.push(SportsUpdate {
@@ -348,9 +324,7 @@ mod tests {
         )?;
         assert_eq!(
             unknown,
-            expected_html(include_str!(
-                "../../tests/fixtures/email/unknown-sports-morning.html"
-            ))
+            include_str!("../../tests/fixtures/email/unknown-sports-morning.html")
         );
         Ok(())
     }

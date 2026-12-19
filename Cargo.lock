@@ -242,8 +242,8 @@ dependencies = [
 
 [[package]]
 name = "email-ui"
-version = "0.1.1"
-source = "git+https://github.com/yazanabuashour/email-ui.git?rev=78f04a4ac98f7289936778673ae55b26a477ce5e#78f04a4ac98f7289936778673ae55b26a477ce5e"
+version = "0.2.0"
+source = "git+https://github.com/yazanabuashour/email-ui.git?rev=f91c2d40b43807aa7cff78c0b5bc367683211935#f91c2d40b43807aa7cff78c0b5bc367683211935"
 dependencies = [
  "clap",
  "serde",

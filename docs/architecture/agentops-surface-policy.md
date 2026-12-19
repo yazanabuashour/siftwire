@@ -42,12 +42,12 @@ boundary.
   confirmation, and existing Markdown/plain-text/final-answer rendering remain
   unchanged; SiftWire consumes only the shared result's HTML.
 - **Capability:** the shared components replace the previous private HTML
-  implementation. Exact-byte assertions use [frozen synthetic outputs](../../crates/siftwire/tests/fixtures/email/README.md)
-  captured before extraction, not expected strings regenerated from the new
-  renderer.
-- **User experience:** this is a presentation ownership change, not a redesign.
-  No new production actions, calls, or configuration are required. Byte parity
-  does not establish rendering in every mail client or real delivery success.
+  implementation. Exact-byte assertions use [reviewed synthetic baselines](../../crates/siftwire/tests/fixtures/email/README.md)
+  for the pinned `email-ui` revision.
+- **User experience:** visual changes land through reviewed `email-ui` revisions
+  and refreshed fixture baselines. No new production actions, calls, or
+  configuration are required. Byte parity does not establish rendering in every
+  mail client or real delivery success.
 
 Copying the template into each caller would leave style changes independently
 maintained. Sharing the runtime would expose unrelated state and lifecycle

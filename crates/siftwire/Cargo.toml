@@ -13,7 +13,8 @@ autolib = false
 [dependencies]
 anyhow = "1"
 email-ui = { git = "https://github.com/yazanabuashour/email-ui.git", rev = "f91c2d40b43807aa7cff78c0b5bc367683211935" }
-feed-rs = "3.0"
+# Hold 3.0.0 until feed-rs 3.1.1 fixes empty Atom text and RSS1 link regressions.
+feed-rs = "=3.0.0"
 # Keep feed-rs on the parser that produced existing feed links and markers.
 feed-url = { package = "url", version = "=2.5.8" }
 fs2 = "0.4"

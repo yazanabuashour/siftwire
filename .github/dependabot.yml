@@ -18,3 +18,7 @@ updates:
       - dependencies
     commit-message:
       prefix: chore
+    ignore:
+      - dependency-name: feed-rs
+        versions:
+          - "3.1.0"

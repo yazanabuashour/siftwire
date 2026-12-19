@@ -17,6 +17,9 @@ pub(super) fn rejection_reason(source: &Source, item: &BriefItem) -> Option<&'st
 }
 
 fn has_embedded_loader(value: &str) -> bool {
+    if !value.contains('?') {
+        return false;
+    }
     Url::parse(value).is_ok_and(|url| {
         url.query_pairs().any(|(_key, parameter)| {
             let parameter = parameter.trim().to_ascii_lowercase();

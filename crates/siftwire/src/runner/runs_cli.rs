@@ -10,7 +10,7 @@ use crate::storage::{
 };
 
 use super::delivery::sent_item;
-use super::evidence::{DeliveryStatus, delivery_status};
+use super::evidence::{DeliveryEvidenceIndex, DeliveryStatus};
 use super::format::{print_table, truncate};
 use super::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE_CODE, emit_json, open_store};
 use crate::contract::ItemDisposition;
@@ -191,6 +191,7 @@ fn render_detail(detail: &RunDetail, parsed: &ShowArguments) -> ExitCode {
     println!();
     render_fetch_block(detail);
     if parsed.sections.candidates {
+        let evidence = DeliveryEvidenceIndex::new(detail);
         println!();
         render_items(
             "must include",
@@ -198,7 +199,7 @@ fn render_detail(detail: &RunDetail, parsed: &ShowArguments) -> ExitCode {
                 .items
                 .iter()
                 .filter(|item| item.category == RUN_ITEM_MUST_INCLUDE),
-            detail,
+            &evidence,
         );
         println!();
         render_items(
@@ -207,7 +208,7 @@ fn render_detail(detail: &RunDetail, parsed: &ShowArguments) -> ExitCode {
                 .items
                 .iter()
                 .filter(|item| item.category == RUN_ITEM_CANDIDATE),
-            detail,
+            &evidence,
         );
     }
     if parsed.sections.dropped {
@@ -294,10 +295,14 @@ fn render_fetch_block(detail: &RunDetail) {
     }
 }
 
-fn render_items<'a>(label: &str, items: impl Iterator<Item = &'a RunItemRow>, detail: &RunDetail) {
+fn render_items<'a>(
+    label: &str,
+    items: impl Iterator<Item = &'a RunItemRow>,
+    evidence: &DeliveryEvidenceIndex<'a>,
+) {
     println!("{label}:");
     for item in items {
-        let status = delivery_status(item, detail);
+        let status = evidence.status(item);
         println!("  {status:?} [{}] {}", item.source_key, item.title);
         println!("    {}", item.url);
     }
@@ -326,16 +331,17 @@ fn render_selected(detail: &RunDetail) {
 }
 
 pub(super) fn detail_json(detail: &RunDetail) -> serde_json::Value {
+    let evidence = DeliveryEvidenceIndex::new(detail);
     serde_json::json!({
         "run": detail.summary,
         "delivery_html": detail.delivery_html,
         "must_include": items_json(
             detail.items.iter().filter(|item| item.category == RUN_ITEM_MUST_INCLUDE),
-            detail,
+            &evidence,
         ),
         "candidates": items_json(
             detail.items.iter().filter(|item| item.category == RUN_ITEM_CANDIDATE),
-            detail,
+            &evidence,
         ),
         "dropped": drops_json(
             detail.items.iter().filter(|item| is_drop(item)),
@@ -364,26 +370,23 @@ fn is_annotation(item: &RunItemRow) -> bool {
 
 fn items_json<'a>(
     items: impl Iterator<Item = &'a RunItemRow>,
-    detail: &RunDetail,
+    evidence: &DeliveryEvidenceIndex<'a>,
 ) -> Vec<ItemJson> {
     items
-        .map(|item| {
-            let status = delivery_status(item, detail);
-            ItemJson {
-                id: item.id.clone(),
-                source_key: item.source_key.clone(),
-                source_label: item.source_label.clone(),
-                kind: item.kind.clone(),
-                section: item.section.clone(),
-                threshold: item.threshold.clone(),
-                priority_rank: item.priority_rank,
-                published_at: item.published_at.clone(),
-                outlet: item.outlet.clone(),
-                title: item.title.clone(),
-                url: item.url.clone(),
-                delivery_status: status,
-                reporting: crate::domain::Reporting::from_recorded(&item.kind, &item.threshold),
-            }
+        .map(|item| ItemJson {
+            id: item.id.clone(),
+            source_key: item.source_key.clone(),
+            source_label: item.source_label.clone(),
+            kind: item.kind.clone(),
+            section: item.section.clone(),
+            threshold: item.threshold.clone(),
+            priority_rank: item.priority_rank,
+            published_at: item.published_at.clone(),
+            outlet: item.outlet.clone(),
+            title: item.title.clone(),
+            url: item.url.clone(),
+            delivery_status: evidence.status(item),
+            reporting: crate::domain::Reporting::from_recorded(&item.kind, &item.threshold),
         })
         .collect()
 }

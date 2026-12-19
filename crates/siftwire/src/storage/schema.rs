@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -7,8 +9,26 @@ use super::{
     RUNTIME_CONFIG_SPORTS_PRE_GAME_DAYS, RUNTIME_CONFIG_SPORTS_TIMEZONE, Store, format_timestamp,
 };
 
+const CURRENT_SCHEMA_VERSION: i64 = 3;
+
 const RELEASE_URL_PREFIXES_MIGRATION: &str =
     "ALTER TABLE brief_source ADD COLUMN release_url_prefixes_json TEXT NOT NULL DEFAULT '[]';";
+
+const SCHEMA_V3_MIGRATION: &[&str] = &[
+    "CREATE TABLE source_http_cache (\
+        source_key TEXT PRIMARY KEY REFERENCES brief_source(key) ON DELETE CASCADE,\
+        cache_key TEXT NOT NULL,\
+        etag TEXT NOT NULL DEFAULT '',\
+        last_modified TEXT NOT NULL DEFAULT '',\
+        items_json TEXT NOT NULL DEFAULT '[]',\
+        updated_at TEXT NOT NULL\
+    );",
+    "CREATE INDEX idx_delivery_delivered_at ON delivery(rtrim(delivered_at, 'Z') DESC, id DESC);",
+    "CREATE INDEX idx_brief_run_started_at ON brief_run(rtrim(started_at, 'Z') DESC, id DESC);",
+    "CREATE INDEX idx_sent_item_kind_url ON sent_item(kind, url);",
+    "CREATE INDEX idx_sent_item_run_id ON sent_item(run_id, id);",
+    "CREATE INDEX idx_sent_item_delivery_id ON sent_item(delivery_id, id);",
+];
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE runtime_config (\
@@ -154,19 +174,24 @@ impl Store {
     pub(super) fn init_schema(&self) -> Result<()> {
         let version = validate_schema(&self.connection)?;
         self.configure()?;
-        if version == 2 {
+        if version == CURRENT_SCHEMA_VERSION {
             return Ok(());
         }
         let transaction =
             Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
                 .context("begin sqlite initialization or upgrade")?;
         if version == 0 {
-            create_schema(&transaction, 2)?;
+            create_schema(&transaction, CURRENT_SCHEMA_VERSION)?;
             seed_runtime_config(&transaction, &format_timestamp(self.timestamp()))?;
         } else {
-            transaction.execute_batch(RELEASE_URL_PREFIXES_MIGRATION)?;
+            if version < 2 {
+                transaction.execute_batch(RELEASE_URL_PREFIXES_MIGRATION)?;
+            }
+            if version < 3 {
+                apply_v3_migration(&transaction)?;
+            }
         }
-        transaction.execute_batch("PRAGMA user_version = 2")?;
+        transaction.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION}"))?;
         transaction
             .commit()
             .context("commit sqlite initialization or upgrade")
@@ -185,17 +210,48 @@ pub(super) fn validate_schema(connection: &Connection) -> Result<i64> {
     if actual.is_empty() && version == 0 {
         return Ok(0);
     }
-    if !matches!(version, 1 | 2) {
-        bail!("incompatible SiftWire database schema version; select a supported database");
-    }
-    let expected = Connection::open_in_memory().context("open schema reference")?;
-    create_schema(&expected, version)?;
-    if actual != schema_objects(&expected)? {
+    let expected = expected_schema_objects(version)?;
+    if actual != expected {
         bail!(
             "incompatible SiftWire database schema; only unmodified supported schemas can be opened or upgraded"
         );
     }
     Ok(version)
+}
+
+type SchemaObjectList = Vec<(String, String, String)>;
+
+fn expected_schema_objects(version: i64) -> Result<&'static [(String, String, String)]> {
+    static V1: LazyLock<Result<SchemaObjectList, String>> =
+        LazyLock::new(|| reference_schema_objects(1).map_err(|error| format!("{error:#}")));
+    static V2: LazyLock<Result<SchemaObjectList, String>> =
+        LazyLock::new(|| reference_schema_objects(2).map_err(|error| format!("{error:#}")));
+    static V3: LazyLock<Result<SchemaObjectList, String>> =
+        LazyLock::new(|| reference_schema_objects(3).map_err(|error| format!("{error:#}")));
+    let cached = match version {
+        1 => &*V1,
+        2 => &*V2,
+        3 => &*V3,
+        _ => bail!("incompatible SiftWire database schema version; select a supported database"),
+    };
+    cached
+        .as_deref()
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn reference_schema_objects(version: i64) -> Result<SchemaObjectList> {
+    let expected = Connection::open_in_memory().context("open schema reference")?;
+    create_schema(&expected, version)?;
+    schema_objects(&expected)
+}
+
+fn apply_v3_migration(connection: &Connection) -> Result<()> {
+    for statement in SCHEMA_V3_MIGRATION {
+        connection
+            .execute_batch(statement)
+            .context("upgrade sqlite schema to v3")?;
+    }
+    Ok(())
 }
 
 fn create_schema(connection: &Connection, version: i64) -> Result<()> {
@@ -204,8 +260,11 @@ fn create_schema(connection: &Connection, version: i64) -> Result<()> {
             .execute_batch(statement)
             .context("initialize sqlite schema")?;
     }
-    if version == 2 {
+    if version >= 2 {
         connection.execute_batch(RELEASE_URL_PREFIXES_MIGRATION)?;
+    }
+    if version >= 3 {
+        apply_v3_migration(connection)?;
     }
     Ok(())
 }

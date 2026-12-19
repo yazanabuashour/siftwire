@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
 use anyhow::{Context, Result, bail, ensure};
 use feed_rs::model::{Entry, FeedType, Link};
 use quick_xml::NsReader;
@@ -35,9 +38,9 @@ pub fn parse_feed(source: &Source, body: &[u8]) -> Result<Vec<FetchedItem>> {
         );
         dates
     } else if feed.feed_type == FeedType::Atom {
-        raw_dates(body, "entry", "updated")?
+        raw_dates(body, RawDateKind::Atom)?
     } else {
-        raw_dates(body, "item", "pubDate")?
+        raw_dates(body, RawDateKind::Rss)?
     };
     Ok(feed
         .entries
@@ -330,26 +333,45 @@ fn feed_link_has_text(reader: &mut PublicationReader<'_>, end: QName<'_>) -> Res
     }
 }
 
-fn raw_dates(body: &[u8], block_name: &str, date_name: &str) -> Result<Vec<String>> {
-    let block_pattern = Regex::new(&format!(
-        r"(?is)<(?:[a-z0-9_-]+:)?{block_name}(?:\s[^>]*)?>(.*?)</(?:[a-z0-9_-]+:)?{block_name}\s*>"
+#[derive(Clone, Copy)]
+enum RawDateKind {
+    Atom,
+    Rss,
+}
+
+fn element_pattern(name: &str) -> Result<Regex, regex::Error> {
+    Regex::new(&format!(
+        r"(?is)<(?:[a-z0-9_-]+:)?{name}(?:\s[^>]*)?>(.*?)</(?:[a-z0-9_-]+:)?{name}\s*>"
     ))
-    .context("compile feed item pattern")?;
-    let date_pattern = child_pattern(date_name)?;
-    let tags_pattern = Regex::new(r"(?is)<[^>]+>").context("compile XML tag pattern")?;
+}
+
+fn raw_dates(body: &[u8], kind: RawDateKind) -> Result<Vec<String>> {
+    static ATOM_PATTERNS: LazyLock<Result<(Regex, Regex), regex::Error>> =
+        LazyLock::new(|| Ok((element_pattern("entry")?, element_pattern("updated")?)));
+    static RSS_PATTERNS: LazyLock<Result<(Regex, Regex), regex::Error>> =
+        LazyLock::new(|| Ok((element_pattern("item")?, element_pattern("pubDate")?)));
+    static TAGS: LazyLock<Result<Regex, regex::Error>> =
+        LazyLock::new(|| Regex::new(r"(?is)<[^>]+>"));
+    let (block_pattern, date_pattern) = match kind {
+        RawDateKind::Atom => ATOM_PATTERNS
+            .as_ref()
+            .map_err(Clone::clone)
+            .context("compile Atom date patterns")?,
+        RawDateKind::Rss => RSS_PATTERNS
+            .as_ref()
+            .map_err(Clone::clone)
+            .context("compile RSS date patterns")?,
+    };
+    let tags_pattern = TAGS
+        .as_ref()
+        .map_err(Clone::clone)
+        .context("compile XML tag pattern")?;
     let xml = String::from_utf8_lossy(body);
     Ok(block_pattern
         .captures_iter(&xml)
         .filter_map(|block| block.get(1))
-        .map(|contents| child_text(contents.as_str(), &date_pattern, &tags_pattern))
+        .map(|contents| child_text(contents.as_str(), date_pattern, tags_pattern))
         .collect())
-}
-
-fn child_pattern(name: &str) -> Result<Regex> {
-    Regex::new(&format!(
-        r"(?is)<(?:[a-z0-9_-]+:)?{name}(?:\s[^>]*)?>(.*?)</(?:[a-z0-9_-]+:)?{name}\s*>"
-    ))
-    .with_context(|| format!("compile feed {name} pattern"))
 }
 
 fn child_text(contents: &str, pattern: &Regex, tags: &Regex) -> String {
@@ -367,8 +389,13 @@ fn xml_text(value: &str, tags: &Regex) -> String {
     {
         return clean_text(cdata);
     }
-    let without_tags = tags.replace_all(trimmed, " ");
-    clean_text(&decode_entities(&without_tags, false))
+    let without_tags = if trimmed.contains('<') {
+        tags.replace_all(trimmed, " ")
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let decoded = decode_entities(&without_tags, false);
+    clean_text(&decoded)
 }
 
 const SUMMARY_MAX_CHARS: usize = 240;
@@ -383,7 +410,10 @@ fn clean_summary(raw: &str) -> String {
     truncate_chars(&cleaned, SUMMARY_MAX_CHARS)
 }
 
-fn strip_html_tags(value: &str) -> String {
+fn strip_html_tags(value: &str) -> Cow<'_, str> {
+    if !value.contains('<') {
+        return Cow::Borrowed(value);
+    }
     let mut output = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();
     while let Some(character) = chars.next() {
@@ -406,7 +436,7 @@ fn strip_html_tags(value: &str) -> String {
         }
         output.push(character);
     }
-    output
+    Cow::Owned(output)
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -419,7 +449,10 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
     format!("{trimmed}...")
 }
 
-fn decode_entities(value: &str, allow_html: bool) -> String {
+fn decode_entities(value: &str, allow_html: bool) -> Cow<'_, str> {
+    if !value.contains('&') {
+        return Cow::Borrowed(value);
+    }
     let mut decoded = String::with_capacity(value.len());
     let mut characters = value.chars();
     while let Some(character) = characters.next() {
@@ -455,7 +488,7 @@ fn decode_entities(value: &str, allow_html: bool) -> String {
             decoded.push_str(&reference);
         }
     }
-    decoded
+    Cow::Owned(decoded)
 }
 
 fn decode_reference(reference: &str, allow_html: bool) -> Option<char> {
@@ -500,7 +533,14 @@ const fn valid_xml_character(code: u32) -> bool {
 }
 
 fn clean_text(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut output = String::with_capacity(value.len());
+    for word in value.split_whitespace() {
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(word);
+    }
+    output
 }
 
 fn looks_like_html(body: &[u8]) -> bool {

@@ -3,6 +3,8 @@ use jiff::{SignedDuration, Timestamp};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 use jiff::tz::TimeZone;
@@ -30,6 +32,7 @@ pub struct SportsOptions {
 
 // Use a recognized scripted-client user agent for ESPN's edge.
 const ESPN_USER_AGENT: &str = "curl/8";
+const SCHEDULE_FETCH_CONCURRENCY: usize = 3;
 
 /// Fetches one schedule source and returns recurring fixture and result updates.
 pub(super) fn fetch_schedule(
@@ -40,19 +43,15 @@ pub(super) fn fetch_schedule(
 ) -> Result<FetchOutput> {
     let sports_updates = match source.schedule_format.as_str() {
         SCHEDULE_FORMAT_ESPN => {
-            let mut updates = espn_updates(
-                source,
-                &client.get_with_headers(&source.url, &[("user-agent", ESPN_USER_AGENT)])?,
-                now,
-                options,
-            )?;
-            if let Some(endpoint) = espn_fixture_endpoint(&source.url)? {
-                updates.extend(espn_updates(
-                    source,
-                    &client.get_with_headers(&endpoint, &[("user-agent", ESPN_USER_AGENT)])?,
-                    now,
-                    options,
-                )?);
+            let fixture_endpoint = espn_fixture_endpoint(&source.url)?;
+            let mut endpoints = vec![source.url.as_str()];
+            if let Some(endpoint) = fixture_endpoint.as_deref() {
+                endpoints.push(endpoint);
+            }
+            let bodies = fetch_urls(client, &endpoints, &[("user-agent", ESPN_USER_AGENT)])?;
+            let mut updates = Vec::new();
+            for body in bodies {
+                updates.extend(espn_updates(source, &body, now, options)?);
             }
             prepare_sports_updates(updates)
         }
@@ -1021,16 +1020,21 @@ fn riot_fetch_updates(
         return Ok(Vec::new());
     }
 
+    let standings_urls = tournament_ids
+        .iter()
+        .map(|tournament_id| {
+            riot_gateway_endpoint(
+                &source.url,
+                "getStandings",
+                "tournamentId",
+                Some(tournament_id),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let standings_bodies = fetch_urls(client, &standings_urls, &headers)?;
     let mut teams = Vec::new();
     let mut found_rankings = false;
-    for tournament_id in tournament_ids {
-        let standings_url = riot_gateway_endpoint(
-            &source.url,
-            "getStandings",
-            "tournamentId",
-            Some(&tournament_id),
-        )?;
-        let standings_body = client.get_with_headers(&standings_url, &headers)?;
+    for standings_body in standings_bodies {
         let standings: RiotStandingsResponse =
             serde_json::from_slice(&standings_body).context("parse Riot standings JSON")?;
         if let Some(rankings) = riot_first_rankings(&standings) {
@@ -1051,6 +1055,48 @@ fn riot_fetch_updates(
         .filter(|event| riot_event_matches_selection(event, &selection))
         .filter_map(|event| riot_event_update(source, event, now, options))
         .collect())
+}
+
+fn fetch_urls<U: AsRef<str> + Sync>(
+    client: &HttpClient,
+    urls: &[U],
+    headers: &[(&str, &str)],
+) -> Result<Vec<Vec<u8>>> {
+    if urls.len() <= 1 {
+        return urls
+            .iter()
+            .map(|url| client.get_with_headers(url.as_ref(), headers))
+            .collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut indexed = thread::scope(|scope| {
+        let workers = (0..SCHEDULE_FETCH_CONCURRENCY.min(urls.len()))
+            .map(|_worker| {
+                let next = &next;
+                scope.spawn(move || {
+                    let mut results = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(url) = urls.get(index) else {
+                            break;
+                        };
+                        results.push((index, client.get_with_headers(url.as_ref(), headers)));
+                    }
+                    results
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut collected = Vec::with_capacity(urls.len());
+        for worker in workers {
+            let results = worker
+                .join()
+                .map_err(|_panic| anyhow::anyhow!("schedule fetch worker panicked"))?;
+            collected.extend(results);
+        }
+        Ok::<_, anyhow::Error>(collected)
+    })?;
+    indexed.sort_unstable_by_key(|(index, _result)| *index);
+    indexed.into_iter().map(|(_index, result)| result).collect()
 }
 
 fn parse_riot_schedule(body: &[u8]) -> Result<RiotScheduleResponse> {
@@ -1704,7 +1750,7 @@ mod tests {
                 sports_updates: vec![upcoming.clone(), upcoming],
                 ..super::FetchOutput::default()
             }),
-            &[],
+            &crate::domain::OutletPolicyIndex::default(),
             None,
             now()?,
         );

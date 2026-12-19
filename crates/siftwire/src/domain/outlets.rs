@@ -1,6 +1,41 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::OutletPolicy;
+
+#[derive(Clone, Debug, Default)]
+pub struct OutletPolicyIndex<'a> {
+    by_matcher: HashMap<String, &'a OutletPolicy>,
+}
+
+impl<'a> OutletPolicyIndex<'a> {
+    #[must_use]
+    pub fn new(policies: &'a [OutletPolicy]) -> Self {
+        let mut by_matcher = HashMap::new();
+        for policy in policies.iter().filter(|policy| policy.enabled) {
+            for name in std::iter::once(&policy.name).chain(&policy.aliases) {
+                let key = normalize_outlet_name(name);
+                if !key.is_empty() {
+                    by_matcher.entry(key).or_insert(policy);
+                }
+            }
+        }
+        Self { by_matcher }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_matcher.is_empty()
+    }
+
+    #[must_use]
+    pub fn find(&self, outlet: &str) -> Option<&'a OutletPolicy> {
+        if self.by_matcher.is_empty() || outlet.trim().is_empty() {
+            return None;
+        }
+        let normalized = normalize_outlet_name(outlet);
+        self.by_matcher.get(&normalized).copied()
+    }
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct OutletConflict {
@@ -26,22 +61,6 @@ pub fn outlet_conflicts(policies: &[OutletPolicy]) -> Vec<OutletConflict> {
             names: names.into_iter().collect(),
         })
         .collect()
-}
-
-pub fn matching_outlet_policy<'a>(
-    outlet: &str,
-    policies: &'a [OutletPolicy],
-) -> Option<&'a OutletPolicy> {
-    if outlet.trim().is_empty() {
-        return None;
-    }
-    let normalized = normalize_outlet_name(outlet);
-    policies.iter().find(|policy| {
-        policy.enabled
-            && std::iter::once(&policy.name)
-                .chain(&policy.aliases)
-                .any(|name| normalize_outlet_name(name) == normalized)
-    })
 }
 
 fn normalize_outlet_name(value: &str) -> String {

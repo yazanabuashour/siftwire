@@ -213,6 +213,12 @@ DNS resolution and redirect, disables proxy bypass, and rejects decoded
 response bodies beyond the measured 16 MiB tripwire. The measurement receipt is
 `receipts/http-response-size.json`.
 
+RSS and GitHub release fetches reuse HTTP `ETag` and `Last-Modified` validators
+cached per source and send `If-None-Match` / `If-Modified-Since` conditional
+GET requests. When `SIFTWIRE_GITHUB_TOKEN` (or `GITHUB_TOKEN`) is set in the
+environment, `github_release` requests send it as a bearer token to
+`api.github.com` and never forward it on redirects.
+
 ## Briefs
 
 ### Request fields and actions
@@ -387,11 +393,13 @@ default of `${XDG_DATA_HOME:-~/.local/share}/siftwire/siftwire.sqlite`.
 directories and files are owner-only. Existing explicit parent directories
 retain their permissions. All commands that open storage can initialize an empty
 database, including inspection and archive reads. Runners with
-`rss-release-routing/v1` also transactionally upgrade the exact schema-1 format
-to schema 2 by adding empty release URL prefix lists. Existing configuration,
+`rss-release-routing/v1` also transactionally upgrade unmodified schema-1 and
+schema-2 databases to schema 3 by adding empty release URL prefix lists (from
+schema 1), the HTTP conditional-GET validator cache table, and query indexes.
+Existing configuration,
 markers, runs, plans, and delivery evidence are retained. Modified or unknown
 schemas are rejected before a read/write connection opens. Back up the database
-before upgrading; older runners cannot open schema 2, so downgrading requires
+before upgrading; older runners cannot open schema 3, so downgrading requires
 the pre-upgrade backup.
 
 Formats predating v0.9.0 remain unsupported; use a fresh database for that

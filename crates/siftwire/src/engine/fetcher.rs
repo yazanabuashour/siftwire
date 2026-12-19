@@ -1,16 +1,23 @@
+use std::env;
+
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use serde::Deserialize;
+use url::Url;
 
-use crate::domain::{SOURCE_KIND_SCHEDULE, Source};
+use crate::domain::{SOURCE_KIND_GITHUB_RELEASE, SOURCE_KIND_RSS, SOURCE_KIND_SCHEDULE, Source};
+use crate::storage::{HttpCacheUpdate, HttpValidator, Store};
 
 use super::feed::parse_feed;
-use super::http::HttpClient;
+use super::http::{ConditionalResponse, HttpClient, HttpConditionalHeaders};
 use super::model::{FetchOutput, FetchedItem};
 use super::schedule::SportsOptions;
 
+const GITHUB_TOKEN_ENVS: &[&str] = &["SIFTWIRE_GITHUB_TOKEN", "GITHUB_TOKEN"];
+
 pub struct Fetcher {
     client: HttpClient,
+    github_auth_header: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -29,10 +36,11 @@ impl Fetcher {
     pub fn new() -> Self {
         Self {
             client: HttpClient::new(),
+            github_auth_header: configured_github_auth_header(),
         }
     }
 
-    /// Fetches and processes one source.
+    /// Fetches and processes one source, using optional HTTP conditional GET validators.
     ///
     /// # Errors
     ///
@@ -41,12 +49,13 @@ impl Fetcher {
     pub fn fetch(
         &self,
         source: &Source,
+        validator: Option<&HttpValidator>,
         now: Timestamp,
         sports_options: &SportsOptions,
     ) -> Result<FetchOutput> {
         match source.kind.as_str() {
-            "rss" => self.fetch_feed(source),
-            "github_release" => self.fetch_github_releases(source),
+            SOURCE_KIND_RSS => self.fetch_feed(source, validator),
+            SOURCE_KIND_GITHUB_RELEASE => self.fetch_github_releases(source, validator),
             SOURCE_KIND_SCHEDULE => {
                 super::schedule::fetch_schedule(&self.client, source, now, sports_options)
             }
@@ -54,25 +63,124 @@ impl Fetcher {
         }
     }
 
-    fn fetch_feed(&self, source: &Source) -> Result<FetchOutput> {
-        let body = self.client.get(&source.url)?;
-        let parsed = parse_feed(source, &body)?;
-        Ok(FetchOutput {
-            items: process_feed_items(source, parsed),
-            ..FetchOutput::default()
-        })
+    /// Hydrates a `304 Not Modified` fetch result from cached items, or recovers with an
+    /// unconditional fetch if the cached payload is missing or corrupt.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the fetch error when either the original or recovery fetch fails.
+    pub fn hydrate_not_modified(
+        &self,
+        store: &Store,
+        source: &Source,
+        output: Result<FetchOutput>,
+        now: Timestamp,
+        sports_options: &SportsOptions,
+    ) -> Result<FetchOutput> {
+        let mut result = output?;
+        let Some(cache_key) = result.not_modified_cache_key.take() else {
+            return Ok(result);
+        };
+        let cached_items = store
+            .http_cache_items_json(&source.key, &cache_key)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str::<Vec<FetchedItem>>(&json).ok());
+        let Some(items) = cached_items else {
+            let mut recovered = self.fetch(source, None, now, sports_options)?;
+            if recovered.cache_update.is_none() {
+                recovered.cache_update = Some(HttpCacheUpdate::Clear {
+                    source_key: source.key.clone(),
+                });
+            }
+            return Ok(recovered);
+        };
+        result.items = if source.kind == SOURCE_KIND_RSS {
+            process_feed_items(source, items)
+        } else {
+            items
+        };
+        Ok(result)
     }
 
-    fn fetch_github_releases(&self, source: &Source) -> Result<FetchOutput> {
+    fn fetch_feed(
+        &self,
+        source: &Source,
+        validator: Option<&HttpValidator>,
+    ) -> Result<FetchOutput> {
+        let mut output = self.fetch_cached(
+            source,
+            &source.url,
+            feed_cache_key(source),
+            &[],
+            validator,
+            |body| parse_feed(source, body),
+        )?;
+        output.items = process_feed_items(source, output.items);
+        Ok(output)
+    }
+
+    fn fetch_github_releases(
+        &self,
+        source: &Source,
+        validator: Option<&HttpValidator>,
+    ) -> Result<FetchOutput> {
         let endpoint = format!(
             "https://api.github.com/repos/{}/releases?per_page=10",
             source.repo
         );
-        let body = self.client.get(&endpoint)?;
-        Ok(FetchOutput {
-            items: parse_releases(source, &body)?,
-            ..FetchOutput::default()
+        let cache_key = format!("github:{endpoint}");
+        let mut headers = Vec::new();
+        if let Some(auth) = &self.github_auth_header {
+            headers.push(("authorization", auth.as_str()));
+        }
+        self.fetch_cached(source, &endpoint, cache_key, &headers, validator, |body| {
+            parse_releases(source, body)
         })
+    }
+
+    fn fetch_cached(
+        &self,
+        source: &Source,
+        endpoint: &str,
+        cache_key: String,
+        headers: &[(&str, &str)],
+        validator: Option<&HttpValidator>,
+        parse: impl FnOnce(&[u8]) -> Result<Vec<FetchedItem>>,
+    ) -> Result<FetchOutput> {
+        let matching = matching_validator(validator, &cache_key);
+        match self.client.get_conditional(endpoint, headers, matching)? {
+            ConditionalResponse::NotModified {
+                etag,
+                last_modified,
+            } => Ok(not_modified_output(
+                &source.key,
+                cache_key,
+                matching,
+                etag,
+                last_modified,
+            )),
+            ConditionalResponse::Modified {
+                body,
+                etag,
+                last_modified,
+            } => {
+                let items = parse(&body)?;
+                let cache_update = build_cache_update(
+                    &source.key,
+                    &cache_key,
+                    etag,
+                    last_modified,
+                    &items,
+                    validator.is_some(),
+                )?;
+                Ok(FetchOutput {
+                    items,
+                    cache_update,
+                    ..FetchOutput::default()
+                })
+            }
+        }
     }
 }
 
@@ -80,6 +188,101 @@ impl Default for Fetcher {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Returns the lowercase host name used to interleave source fetches across hosts.
+#[must_use]
+pub fn source_fetch_host(source: &Source) -> String {
+    if source.kind == SOURCE_KIND_GITHUB_RELEASE {
+        return "api.github.com".to_owned();
+    }
+    Url::parse(&source.url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default()
+}
+
+fn configured_github_auth_header() -> Option<String> {
+    GITHUB_TOKEN_ENVS.iter().find_map(|name| {
+        env::var(name)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(|token| format!("Bearer {token}"))
+    })
+}
+
+fn feed_cache_key(source: &Source) -> String {
+    let mode = if source.is_current_news() {
+        "current"
+    } else {
+        "marker"
+    };
+    format!("rss:{mode}:{}", source.url)
+}
+
+fn matching_validator<'a>(
+    validator: Option<&'a HttpValidator>,
+    cache_key: &str,
+) -> Option<HttpConditionalHeaders<'a>> {
+    validator
+        .filter(|cached| {
+            cached.cache_key == cache_key
+                && (!cached.etag.is_empty() || !cached.last_modified.is_empty())
+        })
+        .map(|cached| HttpConditionalHeaders {
+            etag: cached.etag.as_str(),
+            last_modified: cached.last_modified.as_str(),
+        })
+}
+
+fn not_modified_output(
+    source_key: &str,
+    cache_key: String,
+    previous: Option<HttpConditionalHeaders<'_>>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+) -> FetchOutput {
+    let etag_changed = etag
+        .as_deref()
+        .is_some_and(|next| previous.is_none_or(|prev| prev.etag != next));
+    let last_modified_changed = last_modified
+        .as_deref()
+        .is_some_and(|next| previous.is_none_or(|prev| prev.last_modified != next));
+    let cache_update =
+        (etag_changed || last_modified_changed).then(|| HttpCacheUpdate::RefreshValidators {
+            source_key: source_key.to_owned(),
+            etag: etag_changed.then_some(etag).flatten(),
+            last_modified: last_modified_changed.then_some(last_modified).flatten(),
+        });
+    FetchOutput {
+        not_modified_cache_key: Some(cache_key),
+        cache_update,
+        ..FetchOutput::default()
+    }
+}
+
+fn build_cache_update(
+    source_key: &str,
+    cache_key: &str,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    items: &[FetchedItem],
+    had_cached_row: bool,
+) -> Result<Option<HttpCacheUpdate>> {
+    if etag.is_some() || last_modified.is_some() {
+        let items_json = serde_json::to_string(items).context("serialize cached feed items")?;
+        return Ok(Some(HttpCacheUpdate::Store {
+            source_key: source_key.to_owned(),
+            cache_key: cache_key.to_owned(),
+            etag: etag.unwrap_or_default(),
+            last_modified: last_modified.unwrap_or_default(),
+            items_json,
+        }));
+    }
+    Ok(had_cached_row.then(|| HttpCacheUpdate::Clear {
+        source_key: source_key.to_owned(),
+    }))
 }
 
 pub(super) fn process_feed_items(source: &Source, items: Vec<FetchedItem>) -> Vec<FetchedItem> {

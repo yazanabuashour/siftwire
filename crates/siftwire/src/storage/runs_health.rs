@@ -8,6 +8,37 @@ use crate::contract::HealthDelta;
 
 use super::{FetchLog, Store, bool_i64, format_timestamp, new_run_id, parse_timestamp};
 
+const INSERT_FETCH_LOG_SQL: &str = "INSERT INTO fetch_log \
+    (run_id, source_key, status, error, item_count, created_at, source_label, selection_json) \
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+
+// Keep full per-item and per-fetch evidence for the most recent 30 runs (~15 days at 2 runs/day),
+// matching the 14-day Notes index window while keeping brief_run, delivery, delivery_plan, and
+// sent_item indefinitely.
+const EVIDENCE_RETENTION_RUNS: i64 = 30;
+// Retain at least 2x the 500 fetch logs read for recurring-failure detection.
+const FETCH_LOG_MIN_RETENTION: i64 = 1_000;
+// Compact only after a major historical prune (>50% freelist and >=20 MiB at 4 KiB pages).
+const VACUUM_MIN_FREELIST_PAGES: i64 = 5_120;
+
+macro_rules! recent_run_ids_sql {
+    () => {
+        "SELECT id FROM brief_run ORDER BY rtrim(started_at, 'Z') DESC, id DESC LIMIT ?1"
+    };
+}
+
+macro_rules! prune_delivered_table_sql {
+    ($table:literal) => {
+        concat!(
+            "DELETE FROM ",
+            $table,
+            " WHERE run_id IN (SELECT run_id FROM delivery_once WHERE delivery_id IS NOT NULL AND run_id NOT IN (",
+            recent_run_ids_sql!(),
+            "))"
+        )
+    };
+}
+
 impl Store {
     /// Starts a persisted brief run and returns its random identifier.
     ///
@@ -26,55 +57,27 @@ impl Store {
         Ok(id)
     }
 
-    /// Marks a brief run as finished.
+    /// Reclaims disk space with `VACUUM` only when the freelist exceeds the compaction tripwire.
     ///
     /// # Errors
     ///
-    /// Returns an error when `SQLite` cannot update the run.
-    pub fn finish_run(&self, id: &str, status: &str, summary: &str) -> Result<()> {
-        self.connection
-            .execute(
-                "UPDATE brief_run SET finished_at = ?1, status = ?2, summary = ?3 \
-                 WHERE id = ?4",
-                params![format_timestamp(self.timestamp()), status, summary, id],
-            )
-            .with_context(|| format!("finish brief run {id}"))?;
-        Ok(())
-    }
-
-    /// Inserts one source fetch result, using the storage clock for a default timestamp.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a count exceeds `SQLite`'s integer range or the insert fails.
-    pub fn insert_fetch_log(&self, log: &FetchLog) -> Result<()> {
-        let created_at = if log.created_at == Timestamp::default() {
-            self.timestamp()
-        } else {
-            log.created_at
-        };
-        let item_count = i64::try_from(log.item_count).context("fetch item count is too large")?;
-        let selection_json = serde_json::to_string(&SelectionEvidence {
-            new_items: log.new_item_count,
-            current_news: log.current_news.clone(),
-        })?;
-        self.connection
-            .execute(
-                "INSERT INTO fetch_log \
-                 (run_id, source_key, status, error, item_count, created_at, source_label, selection_json) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    log.run_id,
-                    log.source_key,
-                    log.status,
-                    log.error,
-                    item_count,
-                    format_timestamp(created_at),
-                    log.source_label,
-                    selection_json,
-                ],
-            )
-            .with_context(|| format!("insert fetch log for source {}", log.source_key))?;
+    /// Returns an error when `SQLite` cannot inspect page counts or compact the database.
+    pub(super) fn maybe_vacuum_freelist(&self) -> Result<()> {
+        let page_count: i64 = self
+            .connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .context("read sqlite page_count")?;
+        let freelist_count: i64 = self
+            .connection
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .context("read sqlite freelist_count")?;
+        if freelist_count >= VACUUM_MIN_FREELIST_PAGES
+            && freelist_count.saturating_mul(2) > page_count
+        {
+            self.connection
+                .execute_batch("VACUUM")
+                .context("vacuum reclaimed sqlite pages")?;
+        }
         Ok(())
     }
 
@@ -156,19 +159,122 @@ impl Store {
         current: &BTreeMap<String, String>,
         prior: &BTreeMap<String, String>,
     ) -> Result<()> {
+        if current.is_empty() && prior.is_empty() {
+            return Ok(());
+        }
         let now = format_timestamp(self.timestamp());
         let transaction = self
             .connection
             .unchecked_transaction()
             .context("begin health warning update")?;
-        for (key, message) in current {
-            activate_warning(&transaction, key, message, &now)?;
+        if !current.is_empty() {
+            let mut activate = transaction
+                .prepare_cached(
+                    "INSERT INTO health_warning \
+                     (key_name, message, active, first_seen_at, last_seen_at) \
+                     VALUES (?1, ?2, 1, ?3, ?3) ON CONFLICT(key_name) DO UPDATE SET \
+                     message = excluded.message, \
+                     first_seen_at = CASE WHEN health_warning.active = 0 \
+                         THEN excluded.first_seen_at ELSE health_warning.first_seen_at END, \
+                     active = 1, \
+                     last_seen_at = excluded.last_seen_at, \
+                     resolved_at = NULL",
+                )
+                .context("prepare health warning activation")?;
+            for (key, message) in current {
+                activate
+                    .execute(params![key, message, now])
+                    .with_context(|| format!("activate health warning {key}"))?;
+            }
         }
-        for key in prior.keys().filter(|key| !current.contains_key(*key)) {
-            resolve_warning(&transaction, key, &now)?;
+        let mut resolved = prior
+            .keys()
+            .filter(|key| !current.contains_key(*key))
+            .peekable();
+        if resolved.peek().is_some() {
+            let mut resolve = transaction
+                .prepare_cached(
+                    "UPDATE health_warning SET active = 0, resolved_at = ?1, last_seen_at = ?1 \
+                     WHERE key_name = ?2",
+                )
+                .context("prepare health warning resolution")?;
+            for key in resolved {
+                resolve
+                    .execute(params![now, key])
+                    .with_context(|| format!("resolve health warning {key}"))?;
+            }
         }
         transaction.commit().context("commit health warning update")
     }
+}
+
+pub(super) fn insert_fetch_logs_tx(
+    transaction: &Transaction<'_>,
+    logs: &[FetchLog],
+    now: Timestamp,
+) -> Result<()> {
+    if logs.is_empty() {
+        return Ok(());
+    }
+    let mut statement = transaction
+        .prepare_cached(INSERT_FETCH_LOG_SQL)
+        .context("prepare batched fetch log insert")?;
+    for log in logs {
+        let created_at = if log.created_at == Timestamp::default() {
+            now
+        } else {
+            log.created_at
+        };
+        let item_count = i64::try_from(log.item_count).context("fetch item count is too large")?;
+        let selection_json = serde_json::to_string(&SelectionEvidence {
+            new_items: log.new_item_count,
+            current_news: log.current_news.clone(),
+        })?;
+        statement
+            .execute(params![
+                log.run_id,
+                log.source_key,
+                log.status,
+                log.error,
+                item_count,
+                format_timestamp(created_at),
+                log.source_label,
+                selection_json,
+            ])
+            .with_context(|| format!("insert fetch log for source {}", log.source_key))?;
+    }
+    Ok(())
+}
+
+pub(super) fn prune_historical_evidence_tx(transaction: &Transaction<'_>) -> Result<()> {
+    transaction
+        .execute(
+            prune_delivered_table_sql!("brief_run_item"),
+            [EVIDENCE_RETENTION_RUNS],
+        )
+        .context("prune old brief run items")?;
+    transaction
+        .execute(
+            prune_delivered_table_sql!("brief_run_delivery_context"),
+            [EVIDENCE_RETENTION_RUNS],
+        )
+        .context("prune old delivery contexts")?;
+    transaction
+        .execute(
+            concat!(
+                "DELETE FROM fetch_log \
+                 WHERE id < COALESCE((SELECT id FROM fetch_log ORDER BY id DESC LIMIT 1 OFFSET ?2), 0) \
+                 AND run_id NOT IN (",
+                recent_run_ids_sql!(),
+                ")"
+            ),
+            params![
+                EVIDENCE_RETENTION_RUNS,
+                FETCH_LOG_MIN_RETENTION.saturating_sub(1),
+            ],
+        )
+        .context("prune old fetch logs")?;
+    Ok(())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -219,38 +325,4 @@ pub(super) fn raw_fetch_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawFetc
         item_count: row.get(4)?,
         created_at: row.get(5)?,
     })
-}
-
-fn activate_warning(
-    transaction: &Transaction<'_>,
-    key: &str,
-    message: &str,
-    now: &str,
-) -> Result<()> {
-    transaction
-        .execute(
-            "INSERT INTO health_warning \
-             (key_name, message, active, first_seen_at, last_seen_at) \
-             VALUES (?1, ?2, 1, ?3, ?3) ON CONFLICT(key_name) DO UPDATE SET \
-             message = excluded.message, \
-             first_seen_at = CASE WHEN health_warning.active = 0 \
-                 THEN excluded.first_seen_at ELSE health_warning.first_seen_at END, \
-             active = 1, \
-             last_seen_at = excluded.last_seen_at, \
-             resolved_at = NULL",
-            params![key, message, now],
-        )
-        .with_context(|| format!("activate health warning {key}"))?;
-    Ok(())
-}
-
-fn resolve_warning(transaction: &Transaction<'_>, key: &str, now: &str) -> Result<()> {
-    transaction
-        .execute(
-            "UPDATE health_warning SET active = 0, resolved_at = ?1, last_seen_at = ?1 \
-             WHERE key_name = ?2",
-            params![now, key],
-        )
-        .with_context(|| format!("resolve health warning {key}"))?;
-    Ok(())
 }

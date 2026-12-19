@@ -11,6 +11,9 @@ pub(super) fn parse_rfc2822(value: &str) -> Option<Timestamp> {
             r"\s+([+-](?:[01][0-9]|2[0-3])[0-5][0-9]|(?i-u:UT|GMT|[ECMP][SD]T|[A-IK-Z]))((?s:.*))\z"
         ))
     });
+    if is_standard_rfc2822(value) {
+        return DateTimeParser::new().parse_timestamp(value).ok();
+    }
     let captures = STAMP.as_ref().ok()?.captures(value)?;
     let comments = captures.get(6)?.as_str();
     if !valid_comments(comments) {
@@ -31,6 +34,79 @@ pub(super) fn parse_rfc2822(value: &str) -> Option<Timestamp> {
     DateTimeParser::new()
         .parse_timestamp(format!("{date} {year} {hour}:{minute}:{second} {zone}"))
         .ok()
+}
+
+fn is_standard_rfc2822(value: &str) -> bool {
+    let mut parts = value.split(' ');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let day = if matches!(
+        first.as_bytes(),
+        [a, b, c, b','] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() && c.is_ascii_alphabetic()
+    ) {
+        let Some(day) = parts.next() else {
+            return false;
+        };
+        day
+    } else {
+        first
+    };
+    let (Some(month), Some(year), Some(time), Some(zone), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    matches!(day.len(), 1 | 2)
+        && day.bytes().all(|byte| byte.is_ascii_digit())
+        && month.len() == 3
+        && month.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && year.len() == 4
+        && year.bytes().all(|byte| byte.is_ascii_digit())
+        && is_standard_hms(time)
+        && is_valid_rfc2822_zone(zone)
+}
+
+const fn is_standard_hms(value: &str) -> bool {
+    matches!(
+        value.as_bytes(),
+        [
+            b'0'..=b'9',
+            b'0'..=b'9',
+            b':',
+            b'0'..=b'9',
+            b'0'..=b'9',
+            b':',
+            b'0'..=b'5',
+            b'0'..=b'9',
+        ]
+    )
+}
+
+const fn is_valid_rfc2822_zone(zone: &str) -> bool {
+    match zone.as_bytes() {
+        [
+            b'+' | b'-',
+            b'0' | b'1',
+            b'0'..=b'9',
+            b'0'..=b'5',
+            b'0'..=b'9',
+        ]
+        | [b'+' | b'-', b'2', b'0'..=b'3', b'0'..=b'5', b'0'..=b'9'] => true,
+        [first, second, third] => {
+            zone.eq_ignore_ascii_case("GMT")
+                || (matches!(first.to_ascii_uppercase(), b'E' | b'C' | b'M' | b'P')
+                    && matches!(second.to_ascii_uppercase(), b'S' | b'D')
+                    && third.eq_ignore_ascii_case(&b'T'))
+        }
+        [_, _] => zone.eq_ignore_ascii_case("UT"),
+        [letter] => matches!(letter.to_ascii_uppercase(), b'A'..=b'I' | b'K'..=b'Z'),
+        _ => false,
+    }
 }
 
 fn valid_comments(mut value: &str) -> bool {
@@ -71,6 +147,7 @@ mod tests {
             "Thu, 29 Feb 2024 12:30:00 +0530",
             "Thu, 29 Feb 24 12:30 +0530 (a(nested) comment)(more)",
             "Thu, 29 Feb 02024 12:30:00 +0530",
+            "Thu, 29 Feb 2024 07:00:00 GMT",
         ] {
             assert_eq!(
                 parse_rfc2822(value)
@@ -84,6 +161,7 @@ mod tests {
             "Sat, 31 Dec 2016 23:59:60 GMT",
             "Fri, 29 Feb 2024 12:30:00 +0530",
             "Thu, 29 Feb 2024 12:30:00 XYZ",
+            "Thu, 29 Feb 2024 12:30:00 UTC",
             "Thu , 29 Feb 2024 12:30:00 +0530",
             "Thu, 29 Feb 2024 12:30:00 +2400",
             "Thu, 29 Feb 2024 12:30: 00 +0530",

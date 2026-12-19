@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 
 use crate::contract::{FetchStatus, SportsUpdate, SuppressedPolicyItem};
-use crate::domain::{OutletPolicy, SOURCE_KIND_SCHEDULE, Source};
+use crate::domain::{OutletPolicyIndex, SOURCE_KIND_SCHEDULE, Source};
 use crate::storage::SourceState;
 
 use super::dedup::CollectedItem;
@@ -28,7 +28,7 @@ pub struct SourceOutcome {
 pub fn process_source(
     source: &Source,
     output: Result<FetchOutput>,
-    policies: &[OutletPolicy],
+    policies: &OutletPolicyIndex<'_>,
     state: Option<&SourceState>,
     now: Timestamp,
 ) -> SourceOutcome {
@@ -56,7 +56,7 @@ pub fn process_source(
 fn process_items(
     source: &Source,
     output: FetchOutput,
-    policies: &[OutletPolicy],
+    policies: &OutletPolicyIndex<'_>,
     state: Option<&SourceState>,
     now: Timestamp,
 ) -> SourceOutcome {

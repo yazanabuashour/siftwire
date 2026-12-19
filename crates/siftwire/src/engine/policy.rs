@@ -1,5 +1,5 @@
 use crate::contract::SuppressedPolicyItem;
-use crate::domain::{OUTLET_POLICY_BLOCK, OutletPolicy, Source, matching_outlet_policy};
+use crate::domain::{OUTLET_POLICY_BLOCK, OutletPolicyIndex, Source};
 
 use super::model::FetchedItem;
 
@@ -13,7 +13,7 @@ pub struct OutletPolicyResult {
 pub fn apply_outlet_policies(
     source: &Source,
     items: Vec<FetchedItem>,
-    policies: &[OutletPolicy],
+    policies: &OutletPolicyIndex<'_>,
 ) -> OutletPolicyResult {
     if items.is_empty() || policies.is_empty() {
         return OutletPolicyResult {
@@ -21,10 +21,10 @@ pub fn apply_outlet_policies(
             audit: Vec::new(),
         };
     }
-    let mut kept = Vec::new();
+    let mut kept = Vec::with_capacity(items.len());
     let mut audit = Vec::new();
     for item in items {
-        let Some(policy) = matching_outlet_policy(&item.outlet, policies) else {
+        let Some(policy) = policies.find(&item.outlet) else {
             kept.push(item);
             continue;
         };

@@ -5,7 +5,7 @@ use crate::contract::{DeliveryItem, SportsUpdate};
 
 use super::Store;
 
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct RunDeliveryContext {
     pub max_delivery_items: i64,
     pub sports_updates: Vec<SportsUpdate>,
@@ -65,26 +65,6 @@ impl Store {
             )
             .optional()
             .with_context(|| format!("read delivery eligibility for run {run_id}"))
-    }
-
-    /// Persists the delivery inputs that must survive beyond `run_brief`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when serialization or the database insert fails.
-    pub fn insert_run_delivery_context(
-        &self,
-        run_id: &str,
-        context: &RunDeliveryContext,
-    ) -> Result<()> {
-        let context = serde_json::to_string(context).context("serialize run delivery context")?;
-        self.connection
-            .execute(
-                "INSERT INTO brief_run_delivery_context (run_id, context_json) VALUES (?1, ?2)",
-                params![run_id, context],
-            )
-            .with_context(|| format!("insert delivery context for run {run_id}"))?;
-        Ok(())
     }
 
     /// Reads the persisted delivery inputs for one run.

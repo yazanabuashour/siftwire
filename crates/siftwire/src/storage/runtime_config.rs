@@ -53,13 +53,4 @@ impl Store {
         }
         transaction.commit().context("commit runtime config update")
     }
-
-    /// Sets one runtime configuration value.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the key is empty or `SQLite` cannot store the value.
-    pub fn set_runtime_config(&self, key: &str, value: &str) -> Result<()> {
-        self.set_runtime_config_values(&[(key, value.to_owned())])
-    }
 }

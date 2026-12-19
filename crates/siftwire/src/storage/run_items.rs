@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{FetchLog, Store, StoredSentItem};
+use super::{FetchLog, RunDeliveryContext, Store, StoredSentItem, format_timestamp};
 
 pub const RUN_ITEM_MUST_INCLUDE: &str = "must_include";
 pub const RUN_ITEM_CANDIDATE: &str = "candidate";
@@ -53,26 +54,53 @@ pub struct RunDetail {
     pub sent_items: Vec<StoredSentItem>,
 }
 
+const INSERT_RUN_ITEM_SQL: &str = "INSERT INTO brief_run_item \
+    (run_id, category, source_key, source_label, kind, section, threshold, \
+    priority_rank, published_at, outlet, title, url, \
+    reason, detail) VALUES \
+    (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
+
+macro_rules! run_item_query {
+    ($filter:literal) => {
+        concat!(
+            "SELECT category, source_key, source_label, kind, section, threshold, \
+             priority_rank, published_at, outlet, title, url, reason, detail, CAST(id AS TEXT) \
+             FROM brief_run_item ",
+            $filter
+        )
+    };
+}
+
 impl Store {
-    /// Persists selection evidence for one run inside a single transaction.
+    /// Atomically persists run items, delivery context, finish status, `last_check`, and
+    /// bounded evidence retention for a completed durable run.
     ///
     /// # Errors
     ///
-    /// Returns an error when any item insert fails.
-    pub fn insert_run_items(&self, run_id: &str, items: &[RunItemRow]) -> Result<()> {
+    /// Returns an error when serialization or `SQLite` writes fail.
+    pub fn finalize_brief_run(
+        &self,
+        run_id: &str,
+        items: &[RunItemRow],
+        context: &RunDeliveryContext,
+        summary: &str,
+        last_check: Timestamp,
+    ) -> Result<()> {
+        let context_json =
+            serde_json::to_string(context).context("serialize run delivery context")?;
+        let now = format_timestamp(self.timestamp());
+        let last_check_wire = crate::timestamp::wire(last_check);
         let transaction = self
             .connection
             .unchecked_transaction()
-            .context("begin run item insert")?;
-        for item in items {
-            transaction
-                .execute(
-                    "INSERT INTO brief_run_item \
-                     (run_id, category, source_key, source_label, kind, section, threshold, \
-                     priority_rank, published_at, outlet, title, url, \
-                     reason, detail) VALUES \
-                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                    params![
+            .context("begin brief run finalization")?;
+        if !items.is_empty() {
+            let mut statement = transaction
+                .prepare_cached(INSERT_RUN_ITEM_SQL)
+                .context("prepare run item insert")?;
+            for item in items {
+                statement
+                    .execute(params![
                         run_id,
                         item.category,
                         item.source_key,
@@ -87,13 +115,41 @@ impl Store {
                         item.url,
                         item.reason,
                         item.detail,
-                    ],
-                )
-                .with_context(|| {
-                    format!("insert {} run item for {}", item.category, item.source_key)
-                })?;
+                    ])
+                    .with_context(|| {
+                        format!("insert {} run item for {}", item.category, item.source_key)
+                    })?;
+            }
         }
-        transaction.commit().context("commit run item insert")
+        transaction
+            .execute(
+                "INSERT INTO brief_run_delivery_context (run_id, context_json) VALUES (?1, ?2)",
+                params![run_id, context_json],
+            )
+            .with_context(|| format!("insert delivery context for run {run_id}"))?;
+        transaction
+            .execute(
+                "INSERT INTO runtime_config (key_name, value_text, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key_name) DO UPDATE SET value_text = excluded.value_text, \
+                 updated_at = excluded.updated_at",
+                params!["last_check", last_check_wire, now],
+            )
+            .context("update runtime config last_check")?;
+        transaction
+            .execute(
+                "UPDATE brief_run SET finished_at = ?1, status = 'ok', summary = ?2 WHERE id = ?3",
+                params![now, summary, run_id],
+            )
+            .with_context(|| format!("finish brief run {run_id}"))?;
+        super::runs_health::prune_historical_evidence_tx(&transaction)?;
+        transaction
+            .commit()
+            .context("commit brief run finalization")?;
+        // Compaction is best-effort; never fail a committed run on a transient lock or disk error.
+        if let Err(error) = self.maybe_vacuum_freelist() {
+            eprintln!("siftwire: post-prune database compaction skipped: {error:#}");
+        }
+        Ok(())
     }
 
     /// Reads only the required and candidate selection used to prepare delivery.
@@ -128,16 +184,18 @@ impl Store {
         let Some(summary) = summary else {
             return Ok(None);
         };
+        let delivery_plan = self.delivery_plan_for_run(run_id)?;
         let delivery_html = if summary.delivered_at.is_some() {
-            self.delivery_plan_for_run(run_id)?
-                .map(|plan| plan.html)
+            delivery_plan
+                .as_ref()
+                .map(|plan| plan.html.clone())
                 .filter(|html| !html.is_empty())
         } else {
             None
         };
         Ok(Some(RunDetail {
             delivery_html,
-            delivery_plan: self.delivery_plan_for_run(run_id)?,
+            delivery_plan,
             items: query_run_items(&self.connection, run_id, false)?,
             fetch_logs: query_fetch_logs_for_run(&self.connection, run_id)?,
             sent_items: query_sent_items_for_run(&self.connection, run_id)?,
@@ -164,41 +222,43 @@ fn query_run_items(
     run_id: &str,
     selection_only: bool,
 ) -> Result<Vec<RunItemRow>> {
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok(RunItemRow {
+            id: row.get(13)?,
+            category: row.get(0)?,
+            source_key: row.get(1)?,
+            source_label: row.get(2)?,
+            kind: row.get(3)?,
+            section: row.get(4)?,
+            threshold: row.get(5)?,
+            priority_rank: row.get(6)?,
+            published_at: row.get(7)?,
+            outlet: row.get(8)?,
+            title: row.get(9)?,
+            url: row.get(10)?,
+            reason: row.get(11)?,
+            detail: row.get(12)?,
+        })
+    };
+    if selection_only {
+        let mut statement = connection
+            .prepare_cached(run_item_query!(
+                "WHERE run_id = ?1 AND category IN (?2, ?3) ORDER BY id"
+            ))
+            .context("prepare run delivery item query")?;
+        let rows = statement
+            .query_map(
+                params![run_id, RUN_ITEM_MUST_INCLUDE, RUN_ITEM_CANDIDATE],
+                map_row,
+            )
+            .context("query run delivery items")?;
+        return rows.map(|row| row.context("read run item row")).collect();
+    }
     let mut statement = connection
-        .prepare(
-            "SELECT category, source_key, source_label, kind, section, threshold, \
-             priority_rank, published_at, outlet, title, url, reason, detail, CAST(id AS TEXT) \
-             FROM brief_run_item WHERE run_id = ?1 \
-             AND (NOT ?2 OR category IN (?3, ?4)) ORDER BY id",
-        )
+        .prepare_cached(run_item_query!("WHERE run_id = ?1 ORDER BY id"))
         .context("prepare run item query")?;
     let rows = statement
-        .query_map(
-            params![
-                run_id,
-                selection_only,
-                RUN_ITEM_MUST_INCLUDE,
-                RUN_ITEM_CANDIDATE
-            ],
-            |row| {
-                Ok(RunItemRow {
-                    id: row.get(13)?,
-                    category: row.get(0)?,
-                    source_key: row.get(1)?,
-                    source_label: row.get(2)?,
-                    kind: row.get(3)?,
-                    section: row.get(4)?,
-                    threshold: row.get(5)?,
-                    priority_rank: row.get(6)?,
-                    published_at: row.get(7)?,
-                    outlet: row.get(8)?,
-                    title: row.get(9)?,
-                    url: row.get(10)?,
-                    reason: row.get(11)?,
-                    detail: row.get(12)?,
-                })
-            },
-        )
+        .query_map([run_id], map_row)
         .context("query run items")?;
     rows.map(|row| row.context("read run item row")).collect()
 }

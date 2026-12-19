@@ -55,9 +55,7 @@ fn normalized_fixture() -> Result<(tempfile::TempDir, Store, String)> {
             ..RunItemRow::default()
         },
     ];
-    store.insert_run_items(&run_id, &rows)?;
-    store.insert_run_delivery_context(&run_id, &context)?;
-    store.finish_run(&run_id, "ok", "fixture")?;
+    store.finalize_brief_run(&run_id, &rows, &context, "fixture", Timestamp::default())?;
     Ok((temp, store, run_id))
 }
 
@@ -94,11 +92,12 @@ fn references_disambiguate_identical_sports_links_and_preserve_large_ids() -> Re
             .all(|item| item.run_item_ids.is_empty())
     );
     let detail = store.run_detail(&run_id)?.context("prepared detail")?;
+    let pending_evidence = DeliveryEvidenceIndex::new(&detail);
     assert!(
         detail
             .items
             .iter()
-            .all(|row| delivery_status(row, &detail) == DeliveryStatus::NotDelivered)
+            .all(|row| pending_evidence.status(row) == DeliveryStatus::NotDelivered)
     );
     let replay = crate::runner::delivery::prepare(Paths::default(), &store, &request)?;
     assert_eq!(prepared.prepared_items, replay.prepared_items);
@@ -112,11 +111,12 @@ fn references_disambiguate_identical_sports_links_and_preserve_large_ids() -> Re
         },
     )?;
     let mut delivered_detail = store.run_detail(&run_id)?.context("delivered detail")?;
+    let delivered_evidence = DeliveryEvidenceIndex::new(&delivered_detail);
     assert_eq!(
         delivered_detail
             .items
             .iter()
-            .map(|row| delivery_status(row, &delivered_detail))
+            .map(|row| delivered_evidence.status(row))
             .collect::<Vec<_>>(),
         [DeliveryStatus::Sent, DeliveryStatus::NotSelected]
     );
@@ -125,12 +125,13 @@ fn references_disambiguate_identical_sports_links_and_preserve_large_ids() -> Re
         Some(prepared.html.as_str())
     );
     delivered_detail.delivery_plan = None;
+    let missing_plan_evidence = DeliveryEvidenceIndex::new(&delivered_detail);
     // Delivery evidence requires the confirmed plan, not parsed message links.
     assert_eq!(
         delivered_detail
             .items
             .iter()
-            .map(|row| delivery_status(row, &delivered_detail))
+            .map(|row| missing_plan_evidence.status(row))
             .collect::<Vec<_>>(),
         [DeliveryStatus::Unknown, DeliveryStatus::Unknown]
     );

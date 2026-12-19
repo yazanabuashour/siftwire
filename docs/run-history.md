@@ -95,3 +95,13 @@ does not infer selection mode from current source settings.
 `delivery_html` is the exact saved HTML for a confirmed plan, or null. The runner
 never regenerates it from today's settings. An unconfirmed prepared plan does
 not appear as a confirmed email.
+
+## Retention
+
+Run summaries, confirmed deliveries, `sent_items`, and saved `delivery_html`
+plans are retained indefinitely. Durable brief runs prune per-item collection
+evidence (`must_include`, `candidates`, `dropped`, and `annotations`) and
+delivery context for already-delivered runs beyond the most recent 30 runs, and
+prune historical fetch logs beyond the most recent 30 runs while always keeping
+at least the latest 1,000 fetch-log rows for recurring-failure checks. Undelivered
+runs retain their selection evidence until delivered.

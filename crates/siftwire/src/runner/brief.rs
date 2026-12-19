@@ -1,5 +1,5 @@
 use jiff::{SignedDuration, Timestamp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -10,24 +10,24 @@ use crate::contract::{
     BriefItem, BriefRequest, BriefResult, FetchStatus, HealthDelta, Paths, PreviousBrief,
     SportsUpdate, SuppressedItem, SuppressedPolicyItem,
 };
-use crate::domain::{OUTLET_POLICY_BLOCK, Source};
+use crate::domain::{OUTLET_POLICY_BLOCK, OutletPolicyIndex, Source};
 use crate::engine::{
     CURRENT_NEWS_HOURS, FetchOutput, Fetcher, RecentSuppression, SportsOptions,
     add_recurring_failure_warnings, brief_summary, build_health_footnote,
     cap_candidates_per_source, classify, enabled_source_keys, prepare_sports_updates,
-    process_source, render_sports_section, suppress_delivered_forum_threads,
+    process_source, render_sports_section, source_fetch_host, suppress_delivered_forum_threads,
     suppress_recent_candidates,
 };
 use crate::storage::RUN_ITEM_ANNOTATION;
 use crate::storage::{
-    Delivery, FetchLog, RUN_ITEM_CANDIDATE, RUN_ITEM_DROPPED, RUN_ITEM_MUST_INCLUDE,
+    Delivery, FetchLog, HttpValidator, RUN_ITEM_CANDIDATE, RUN_ITEM_DROPPED, RUN_ITEM_MUST_INCLUDE,
     RunDeliveryContext, RunItemRow, Store,
 };
 
 use super::delivery;
 use super::options::BriefOptions;
 
-const SOURCE_FETCH_CONCURRENCY: usize = 4;
+const SOURCE_FETCH_CONCURRENCY: usize = 16;
 
 pub(super) fn run_action(
     paths: Paths,
@@ -86,13 +86,17 @@ fn run(paths: Paths, store: &Store, dry_run: bool) -> Result<BriefResult> {
             &accumulator.suppressed_policy,
         )
     };
+    let source_labels = sources
+        .iter()
+        .map(|source| (source.key.as_str(), source.label.as_str()))
+        .collect::<HashMap<_, _>>();
     for row in &mut run_rows {
-        if let Some(source) = sources.iter().find(|source| source.key == row.source_key) {
-            row.source_label.clone_from(&source.label);
+        if let Some(label) = source_labels.get(row.source_key.as_str()) {
+            (*label).clone_into(&mut row.source_label);
         }
     }
     accumulator.warnings.append(&mut options.warnings);
-    let health_delta = finish_health(store, &sources, &mut accumulator, now, dry_run)?;
+    let health_delta = finish_health(store, &sources, &mut accumulator, dry_run)?;
     let health_footnote = build_health_footnote(&health_delta, &accumulator.statuses);
     let sports_updates = prepare_sports_updates(std::mem::take(&mut accumulator.sports_updates));
     let sports_section = render_sports_section(&sports_updates, &options.sports.timezone);
@@ -106,9 +110,8 @@ fn run(paths: Paths, store: &Store, dry_run: bool) -> Result<BriefResult> {
         &health_footnote,
     );
     if !dry_run {
-        store.insert_run_items(&run_id, &run_rows)?;
-        persist_delivery_context(store, &run_id, &options, &sports_updates, &health_footnote)?;
-        store.finish_run(&run_id, "ok", &summary)?;
+        let context = delivery_context(&options, &sports_updates, &health_footnote)?;
+        store.finalize_brief_run(&run_id, &run_rows, &context, &summary, now)?;
     }
     let candidate_slots = usize::try_from(options.max_delivery_items).unwrap_or_default();
     Ok(BriefResult {
@@ -155,7 +158,6 @@ fn finish_health(
     store: &Store,
     sources: &[Source],
     accumulator: &mut Accumulator,
-    now: Timestamp,
     dry_run: bool,
 ) -> Result<HealthDelta> {
     if !dry_run {
@@ -166,11 +168,7 @@ fn finish_health(
             &mut accumulator.warnings,
         );
     }
-    let delta = store.health_delta(&accumulator.warnings, !dry_run)?;
-    if !dry_run {
-        store.set_runtime_config("last_check", &crate::timestamp::wire(now))?;
-    }
-    Ok(delta)
+    store.health_delta(&accumulator.warnings, !dry_run)
 }
 
 fn collect_sources(
@@ -182,79 +180,101 @@ fn collect_sources(
     sports_options: &SportsOptions,
 ) -> Result<Accumulator> {
     let policies = store.list_outlet_policies()?;
-    let run = SourceRun {
-        store,
-        policies: &policies,
-        run_id,
-        dry_run,
-        now,
-    };
+    let policy_index = OutletPolicyIndex::new(&policies);
+    let states = store.list_source_states()?;
+    let validators = store.list_http_cache_validators()?;
+    let fetcher = Fetcher::new();
+    let outputs = fetch_sources(&fetcher, sources, &validators, now, sports_options);
     let mut accumulator = Accumulator::default();
-    for (source, output) in sources
-        .iter()
-        .zip(fetch_sources(sources, now, sports_options))
-    {
-        record_source(source, output, &run, &mut accumulator)?;
+    let mut next_states = Vec::new();
+    let mut fetch_logs = Vec::with_capacity(sources.len());
+    let mut cache_updates = Vec::new();
+    for (source, output) in sources.iter().zip(outputs) {
+        let mut output = fetcher.hydrate_not_modified(store, source, output, now, sports_options);
+        let cache_update = output
+            .as_mut()
+            .ok()
+            .and_then(|fetched| fetched.cache_update.take());
+        let state = (!source.is_current_news())
+            .then(|| states.get(&source.key))
+            .flatten();
+        let outcome = process_source(source, output, &policy_index, state, now);
+        if !dry_run {
+            if let Some(next_state) = outcome.next_state {
+                next_states.push(next_state);
+            }
+            if let Some(update) = cache_update {
+                cache_updates.push(update);
+            }
+            let fetch_status = &outcome.status;
+            fetch_logs.push(FetchLog {
+                run_id: run_id.to_owned(),
+                source_label: fetch_status.source_label.clone(),
+                source_key: fetch_status.source_key.clone(),
+                status: fetch_status.status.clone(),
+                error: fetch_status.error.clone(),
+                item_count: fetch_status.items,
+                new_item_count: fetch_status.new_items,
+                current_news: fetch_status.current_news.clone(),
+                ..FetchLog::default()
+            });
+        }
+        accumulator.collected.extend(outcome.collected);
+        accumulator.sports_updates.extend(outcome.sports_updates);
+        accumulator
+            .suppressed_policy
+            .extend(outcome.suppressed_policy);
+        accumulator.warnings.extend(outcome.warnings);
+        accumulator.statuses.push(outcome.status);
+    }
+    if !dry_run {
+        store.record_collection_batch(&next_states, &fetch_logs, &cache_updates)?;
     }
     Ok(accumulator)
 }
 
-struct SourceRun<'a> {
-    store: &'a Store,
-    policies: &'a [crate::domain::OutletPolicy],
-    run_id: &'a str,
-    dry_run: bool,
-    now: Timestamp,
-}
-
-fn record_source(
-    source: &Source,
-    output: Result<FetchOutput>,
-    run: &SourceRun<'_>,
-    accumulator: &mut Accumulator,
-) -> Result<()> {
-    let state = if source.is_current_news() {
-        None
-    } else {
-        run.store.source_state(&source.key)?
-    };
-    let outcome = process_source(source, output, run.policies, state.as_ref(), run.now);
-    if !run.dry_run {
-        if let Some(next_state) = &outcome.next_state {
-            run.store.upsert_source_state(next_state)?;
-        }
-        let status = &outcome.status;
-        run.store.insert_fetch_log(&FetchLog {
-            run_id: run.run_id.to_owned(),
-            source_label: status.source_label.clone(),
-            source_key: status.source_key.clone(),
-            status: status.status.clone(),
-            error: status.error.clone(),
-            item_count: status.items,
-            new_item_count: status.new_items,
-            current_news: status.current_news.clone(),
-            ..FetchLog::default()
-        })?;
-    }
-    accumulator.collected.extend(outcome.collected);
-    accumulator.sports_updates.extend(outcome.sports_updates);
-    accumulator
-        .suppressed_policy
-        .extend(outcome.suppressed_policy);
-    accumulator.warnings.extend(outcome.warnings);
-    accumulator.statuses.push(outcome.status);
-    Ok(())
-}
-
 fn fetch_sources(
+    fetcher: &Fetcher,
     sources: &[Source],
+    validators: &HashMap<String, HttpValidator>,
     now: Timestamp,
     sports_options: &SportsOptions,
 ) -> Vec<Result<FetchOutput>> {
-    let fetcher = Fetcher::new();
-    run_bounded_ordered(sources, SOURCE_FETCH_CONCURRENCY, |source| {
-        fetcher.fetch(source, now, sports_options)
-    })
+    let dispatch_order = interleave_sources_by_host(sources);
+    let outputs = run_bounded_ordered(&dispatch_order, SOURCE_FETCH_CONCURRENCY, |&index| {
+        let source = sources
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("invalid source dispatch index {index}"))?;
+        let validator = validators.get(&source.key);
+        fetcher.fetch(source, validator, now, sports_options)
+    });
+    let mut indexed = dispatch_order.into_iter().zip(outputs).collect::<Vec<_>>();
+    indexed.sort_unstable_by_key(|(index, _output)| *index);
+    indexed.into_iter().map(|(_index, output)| output).collect()
+}
+
+/// Orders source indexes round-robin across hosts so slow single-source hosts and
+/// paced multi-source hosts start together at t=0.
+fn interleave_sources_by_host(sources: &[Source]) -> Vec<usize> {
+    let mut by_host: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, source) in sources.iter().enumerate() {
+        by_host
+            .entry(source_fetch_host(source))
+            .or_default()
+            .push(index);
+    }
+    let mut buckets = by_host.into_values().collect::<Vec<_>>();
+    buckets.sort_by_key(|bucket| std::cmp::Reverse(bucket.len()));
+    let max_depth = buckets.first().map_or(0, Vec::len);
+    let mut order = Vec::with_capacity(sources.len());
+    for round in 0..max_depth {
+        for bucket in &buckets {
+            if let Some(&index) = bucket.get(round) {
+                order.push(index);
+            }
+        }
+    }
+    order
 }
 
 fn run_bounded_ordered<Input, Output, Work>(
@@ -391,27 +411,22 @@ fn item_row(category: &str, item: &BriefItem, reason: &str, detail: &str) -> Run
     }
 }
 
-fn persist_delivery_context(
-    store: &Store,
-    run_id: &str,
+fn delivery_context(
     options: &BriefOptions,
     sports_updates: &[SportsUpdate],
     health_footnote: &str,
-) -> Result<()> {
-    store.insert_run_delivery_context(
-        run_id,
-        &RunDeliveryContext {
-            max_delivery_items: options.max_delivery_items,
-            sports_updates: sports_updates.to_vec(),
-            sports_timezone: options
-                .sports
-                .timezone
-                .iana_name()
-                .context("sports time zone must have an IANA name")?
-                .to_owned(),
-            health_footnote: health_footnote.to_owned(),
-        },
-    )
+) -> Result<RunDeliveryContext> {
+    Ok(RunDeliveryContext {
+        max_delivery_items: options.max_delivery_items,
+        sports_updates: sports_updates.to_vec(),
+        sports_timezone: options
+            .sports
+            .timezone
+            .iana_name()
+            .context("sports time zone must have an IANA name")?
+            .to_owned(),
+        health_footnote: health_footnote.to_owned(),
+    })
 }
 
 fn previous_brief(delivery: Delivery) -> PreviousBrief {

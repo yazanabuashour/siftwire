@@ -255,13 +255,17 @@ fn fetch_evidence_preserves_new_snapshots_on_reopen() -> Result<()> {
     let temp = tempfile::TempDir::new()?;
     let database = temp.path().join("fetch.sqlite");
     let store = Store::open(&database)?;
-    store.insert_fetch_log(&FetchLog {
-        run_id: "new".to_owned(),
-        source_key: "feed".to_owned(),
-        source_label: "Recorded label".to_owned(),
-        status: "error".to_owned(),
-        ..FetchLog::default()
-    })?;
+    store.record_collection_batch(
+        &[],
+        &[FetchLog {
+            run_id: "new".to_owned(),
+            source_key: "feed".to_owned(),
+            source_label: "Recorded label".to_owned(),
+            status: "error".to_owned(),
+            ..FetchLog::default()
+        }],
+        &[],
+    )?;
     drop(store);
     let reopened = Store::open(&database)?;
     let logs = reopened.recent_fetch_logs(10)?;

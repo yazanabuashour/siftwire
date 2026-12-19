@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 mod outlets;
 mod reporting;
-pub use outlets::{matching_outlet_policy, outlet_conflicts};
+pub use outlets::{OutletPolicyIndex, outlet_conflicts};
 pub use reporting::Reporting;
 use std::env;
 

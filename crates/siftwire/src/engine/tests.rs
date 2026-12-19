@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result, bail};
 
 use crate::contract::{CurrentNewsStatus, HealthDelta};
-use crate::domain::{OutletPolicy, Source};
+use crate::domain::{OutletPolicy, OutletPolicyIndex, Source};
 use crate::storage::{FetchLog, SourceState, StoredSentItem};
 
 use super::dedup::{ClassifiedItems, classify};
@@ -238,7 +238,7 @@ fn guidless_rss_links_keep_saved_marker_boundaries() -> Result<()> {
             items: items.clone(),
             ..FetchOutput::default()
         }),
-        &[],
+        &OutletPolicyIndex::default(),
         Some(&state(escaped)),
         Timestamp::default(),
     );
@@ -305,10 +305,11 @@ fn outlet_extraction_and_policy_matching_work_together() -> Result<()> {
             ..OutletPolicy::default()
         },
     ];
+    let policy_index = OutletPolicyIndex::new(&policies);
     let result = apply_outlet_policies(
         &source("combined"),
         vec![title_item, alias_item, watched_item],
-        &policies,
+        &policy_index,
     );
     assert_eq!(
         result.audit.len(),
@@ -672,11 +673,12 @@ fn current_news_uses_the_whole_feed_and_dates_not_markers_or_order() -> Result<(
         latest_identity: "id-0".to_owned(),
         ..SourceState::default()
     };
-    let fresh = process_source(&feed, Ok(output.clone()), &[], None, now);
+    let empty_policies = OutletPolicyIndex::default();
+    let fresh = process_source(&feed, Ok(output.clone()), &empty_policies, None, now);
     let mut reordered = output.clone();
     reordered.items.reverse();
     feed.threshold = "medium".to_owned();
-    let repeated = process_source(&feed, Ok(reordered), &[], Some(&state), now);
+    let repeated = process_source(&feed, Ok(reordered), &empty_policies, Some(&state), now);
     assert!(
         fresh.next_state.is_none(),
         "optional source proposed a marker"
@@ -720,18 +722,14 @@ fn current_news_uses_the_whole_feed_and_dates_not_markers_or_order() -> Result<(
         urls(&repeated.collected),
         "marker or order changed candidates"
     );
-    let blocked = process_source(
-        &feed,
-        Ok(output),
-        &[OutletPolicy {
-            name: "Publisher".to_owned(),
-            policy: "block".to_owned(),
-            enabled: true,
-            ..OutletPolicy::default()
-        }],
-        Some(&state),
-        now,
-    );
+    let blocked_policies = [OutletPolicy {
+        name: "Publisher".to_owned(),
+        policy: "block".to_owned(),
+        enabled: true,
+        ..OutletPolicy::default()
+    }];
+    let blocked_index = OutletPolicyIndex::new(&blocked_policies);
+    let blocked = process_source(&feed, Ok(output), &blocked_index, Some(&state), now);
     assert_eq!(
         serde_json::to_value(&blocked.status.current_news)?,
         serde_json::to_value(&expected)?,
@@ -778,9 +776,7 @@ fn current_news_preserves_declared_feed_encoding() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn current_news_atom_requires_publication_while_required_keeps_updated() -> Result<()> {
-    let xml = br#"<feed xmlns="http://www.w3.org/2005/Atom">
+const ATOM_PUBLICATION_XML: &[u8] = br#"<feed xmlns="http://www.w3.org/2005/Atom">
         <title>Fixture</title><id>fixture</id><updated>2026-04-23T12:00:00Z</updated>
         <entry><title>Old publication</title><id>old</id><published>2026-04-20T00:00:00Z</published><updated>2026-04-23T12:00:00Z</updated></entry>
         <entry><title>Update only</title><id>updated</id><updated>2026-04-23T12:00:00Z</updated></entry>
@@ -803,15 +799,22 @@ fn current_news_atom_requires_publication_while_required_keeps_updated() -> Resu
         <unknown:entry><title>Undeclared entry</title><published>2026-04-23T11:00:00Z</published></unknown:entry>
         <entry><title>Nested primary</title><published><date>2026-04-23T11:00:00Z</date></published></entry>
         </feed>"#;
+
+#[test]
+fn current_news_atom_requires_publication_while_required_keeps_updated() -> Result<()> {
     let feed = source("atom");
     let now = crate::timestamp::parse("2026-04-23T12:00:00Z")?;
+    let empty_policies = OutletPolicyIndex::default();
+    let fetch = |items| {
+        Ok(FetchOutput {
+            items,
+            ..FetchOutput::default()
+        })
+    };
     let processed = process_source(
         &feed,
-        Ok(FetchOutput {
-            items: parse_feed(&feed, xml)?,
-            ..FetchOutput::default()
-        }),
-        &[],
+        fetch(parse_feed(&feed, ATOM_PUBLICATION_XML)?),
+        &empty_policies,
         None,
         now,
     );
@@ -841,7 +844,7 @@ fn current_news_atom_requires_publication_while_required_keeps_updated() -> Resu
         threshold: "always".to_owned(),
         ..feed
     };
-    let required_items = parse_feed(&required, xml)?;
+    let required_items = parse_feed(&required, ATOM_PUBLICATION_XML)?;
     assert_eq!(
         required_items
             .first()
@@ -855,11 +858,8 @@ fn current_news_atom_requires_publication_while_required_keeps_updated() -> Resu
     };
     let required_outcome = process_source(
         &required,
-        Ok(FetchOutput {
-            items: required_items,
-            ..FetchOutput::default()
-        }),
-        &[],
+        fetch(required_items),
+        &empty_policies,
         Some(&state),
         now,
     );

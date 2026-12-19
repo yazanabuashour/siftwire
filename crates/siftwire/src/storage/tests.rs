@@ -71,6 +71,33 @@ fn collection_descriptor_preserves_sqlite_lifetime_locks() -> Result<()> {
     Ok(())
 }
 
+fn schema_version(store: &Store) -> Result<i64> {
+    store
+        .connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .context("read schema user_version")
+}
+
+fn downgrade_schema_to(store: &Store, version: i64) -> Result<()> {
+    store.connection.execute_batch(
+        "DROP TABLE source_http_cache; \
+         DROP INDEX idx_delivery_delivered_at; \
+         DROP INDEX idx_brief_run_started_at; \
+         DROP INDEX idx_sent_item_kind_url; \
+         DROP INDEX idx_sent_item_run_id; \
+         DROP INDEX idx_sent_item_delivery_id;",
+    )?;
+    if version < 2 {
+        store
+            .connection
+            .execute_batch("ALTER TABLE brief_source DROP COLUMN release_url_prefixes_json;")?;
+    }
+    store
+        .connection
+        .execute_batch(&format!("PRAGMA user_version = {version};"))?;
+    Ok(())
+}
+
 fn test_store() -> Result<(TempDir, Store)> {
     let temp = TempDir::new()?;
     let store = Store::open(temp.path().join("siftwire.sqlite"))?;
@@ -89,7 +116,7 @@ fn incompatible_databases_are_rejected_without_mutation() -> Result<()> {
             "partial",
             "CREATE TABLE brief_source (key TEXT PRIMARY KEY); PRAGMA user_version = 1;",
         ),
-        ("future", "PRAGMA user_version = 3;"),
+        ("future", "PRAGMA user_version = 4;"),
         ("foreign", "PRAGMA application_id = 42;"),
     ] {
         let path = temp.path().join(format!("{name}.sqlite"));
@@ -125,7 +152,7 @@ fn incompatible_uncheckpointed_wal_is_rejected_without_mutation() -> Result<()> 
     let writer = Connection::open(&source)?;
     writer.execute_batch(
         "PRAGMA wal_autocheckpoint = 0; \
-         PRAGMA user_version = 3; \
+         PRAGMA user_version = 4; \
          CREATE TABLE preserved (value TEXT); \
          INSERT INTO preserved VALUES ('committed only in WAL');",
     )?;
@@ -145,6 +172,14 @@ fn incompatible_uncheckpointed_wal_is_rejected_without_mutation() -> Result<()> 
     assert!(fs::read(&path)? == before, "rejection checkpointed WAL");
     assert!(fs::read(&wal)? == wal_before, "rejection modified WAL");
     Ok(())
+}
+
+fn runtime_config_snapshot(store: &Store) -> Result<Vec<(String, String, String)>> {
+    Ok(store
+        .connection
+        .prepare("SELECT key_name, value_text, updated_at FROM runtime_config ORDER BY key_name")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 #[test]
@@ -168,13 +203,17 @@ fn reopening_preserves_configuration_state_and_delivery_evidence() -> Result<()>
         enabled: true,
         ..Source::default()
     })?;
-    store.upsert_source_state(&super::SourceState {
-        source_key: "feed".to_owned(),
-        latest_identity: "guid".to_owned(),
-        ..super::SourceState::default()
-    })?;
+    store.record_collection_batch(
+        &[super::SourceState {
+            source_key: "feed".to_owned(),
+            latest_identity: "guid".to_owned(),
+            ..super::SourceState::default()
+        }],
+        &[],
+        &[],
+    )?;
     let run_id = store.start_run(false)?;
-    store.insert_run_items(
+    store.finalize_brief_run(
         &run_id,
         &[super::RunItemRow {
             category: super::RUN_ITEM_CANDIDATE.to_owned(),
@@ -184,6 +223,9 @@ fn reopening_preserves_configuration_state_and_delivery_evidence() -> Result<()>
             title: "Recorded story".to_owned(),
             ..super::RunItemRow::default()
         }],
+        &super::RunDeliveryContext::default(),
+        "ok",
+        Timestamp::default(),
     )?;
     let message = "Exact email\r\n  Preserve spacing & punctuation.\n";
     let html = "<p>Exact email &amp; spacing</p>\r\n";
@@ -193,24 +235,20 @@ fn reopening_preserves_configuration_state_and_delivery_evidence() -> Result<()>
     };
     store.insert_delivery_plan(&plan)?;
     store.insert_delivery(&plan)?;
-    let state = store.source_state("feed")?.context("original state")?;
+    let state = store
+        .list_source_states()?
+        .remove("feed")
+        .context("original state")?;
     let items = serde_json::to_value(store.run_detail(&run_id)?.context("original run")?.items)?;
-    let config_rows: Vec<(String, String, String)> = store
-        .connection
-        .prepare("SELECT key_name, value_text, updated_at FROM runtime_config ORDER BY key_name")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    store.connection.execute_batch(
-        "ALTER TABLE brief_source DROP COLUMN release_url_prefixes_json; PRAGMA user_version = 1;",
-    )?;
+    let config_rows = runtime_config_snapshot(&store)?;
+    downgrade_schema_to(&store, 2)?;
     drop(store);
+    let upgraded_v2 = Store::open(temp.path().join("siftwire.sqlite"))?;
+    assert_eq!(schema_version(&upgraded_v2)?, 3);
+    downgrade_schema_to(&upgraded_v2, 1)?;
+    drop(upgraded_v2);
     let migrated = Store::open(temp.path().join("siftwire.sqlite"))?;
-    assert_eq!(
-        migrated
-            .connection
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-        2
-    );
+    assert_eq!(schema_version(&migrated)?, 3);
     let source = migrated.list_sources(true)?.remove(0);
     assert_eq!(source.release_url_prefixes, Vec::<String>::new());
     migrated.upsert_source(Source {
@@ -226,7 +264,8 @@ fn reopening_preserves_configuration_state_and_delivery_evidence() -> Result<()>
     );
     assert_eq!(
         reopened
-            .source_state("feed")?
+            .list_source_states()?
+            .get("feed")
             .context("preserved state")?
             .checked_at,
         state.checked_at
@@ -235,12 +274,11 @@ fn reopening_preserves_configuration_state_and_delivery_evidence() -> Result<()>
     assert_eq!(serde_json::to_value(detail.items)?, items);
     assert_eq!(detail.summary.message.as_deref(), Some(message));
     assert_eq!(detail.delivery_html.as_deref(), Some(html));
-    let after: Vec<(String, String, String)> = reopened
-        .connection
-        .prepare("SELECT key_name, value_text, updated_at FROM runtime_config ORDER BY key_name")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    assert_eq!(after, config_rows, "reopening rewrote configuration");
+    assert_eq!(
+        runtime_config_snapshot(&reopened)?,
+        config_rows,
+        "reopening rewrote configuration"
+    );
     Ok(())
 }
 
@@ -273,7 +311,7 @@ fn malformed_stored_values_are_rejected_instead_of_adapted() -> Result<()> {
         store.recent_deliveries(1).is_err(),
         "malformed timestamp became zero time"
     );
-    store.insert_fetch_log(&super::FetchLog::default())?;
+    store.record_collection_batch(&[], &[super::FetchLog::default()], &[])?;
     store
         .connection
         .execute("UPDATE fetch_log SET selection_json = ''", [])?;
@@ -454,7 +492,13 @@ fn delivery_replay_returns_original_items_and_changed_messages_conflict() -> Res
 fn delivered_run_with_empty_plan_html_has_no_delivery_html() -> Result<()> {
     let (temp, store) = test_store()?;
     let run_id = store.start_run(false)?;
-    store.finish_run(&run_id, "ok", "no items")?;
+    store.finalize_brief_run(
+        &run_id,
+        &[],
+        &super::RunDeliveryContext::default(),
+        "no items",
+        Timestamp::default(),
+    )?;
     let plan = delivery_plan(&run_id, "NO_REPLY", Vec::new());
     store.insert_delivery_plan(&plan)?;
     store.insert_delivery(&plan)?;
@@ -576,6 +620,109 @@ fn health_delta_previews_persists_and_resolves_by_warning_key() -> Result<()> {
         warning_row(&store, "feed:a")?,
         (1, at(1_700_000_004), at(1_700_000_004), None),
         "reactivating a resolved warning did not reset first_seen_at"
+    );
+    Ok(())
+}
+
+#[test]
+fn collection_batch_persists_http_cache_validators_by_cache_key() -> Result<()> {
+    let (_temp, store) = test_store()?;
+    store.upsert_source(Source {
+        key: "feed".to_owned(),
+        label: "Feed".to_owned(),
+        kind: "rss".to_owned(),
+        url: "https://example.test/feed".to_owned(),
+        section: "news".to_owned(),
+        threshold: "always".to_owned(),
+        enabled: true,
+        ..Source::default()
+    })?;
+    let key = "rss:marker:https://example.test/feed";
+    store.record_collection_batch(
+        &[],
+        &[],
+        &[super::HttpCacheUpdate::Store {
+            source_key: "feed".to_owned(),
+            cache_key: key.to_owned(),
+            etag: "\"v1\"".to_owned(),
+            last_modified: String::new(),
+            items_json: "[]".to_owned(),
+        }],
+    )?;
+    assert_eq!(
+        store
+            .list_http_cache_validators()?
+            .get("feed")
+            .map(|validator| validator.etag.as_str()),
+        Some("\"v1\""),
+        "HTTP cache validator was not stored"
+    );
+    assert_eq!(
+        store.http_cache_items_json("feed", key)?.as_deref(),
+        Some("[]"),
+        "matching HTTP cache payload missing"
+    );
+    assert_eq!(
+        store.http_cache_items_json("feed", "rss:current:https://example.test/feed")?,
+        None,
+        "mismatched cache key returned stale payload"
+    );
+    Ok(())
+}
+
+#[test]
+fn finalization_prunes_old_delivered_evidence_while_preserving_deliveries_and_undelivered_runs()
+-> Result<()> {
+    let (_temp, store) = test_store()?;
+    let context = super::RunDeliveryContext {
+        max_delivery_items: 7,
+        sports_updates: Vec::new(),
+        sports_timezone: "UTC".to_owned(),
+        health_footnote: String::new(),
+    };
+    for index in 0..33_i64 {
+        let tick = Timestamp::new(1_700_000_000_i64.saturating_add(index), 0).unwrap_or_default();
+        let run_id = format!("run-{index:02}");
+        store.connection.execute(
+            "INSERT INTO brief_run (id, started_at, dry_run, status, summary) VALUES (?1, ?2, 0, 'running', '')",
+            rusqlite::params![run_id, super::format_timestamp(tick)],
+        )?;
+        let item = super::RunItemRow {
+            category: super::RUN_ITEM_CANDIDATE.to_owned(),
+            source_key: "feed".to_owned(),
+            title: format!("Story {index}"),
+            ..super::RunItemRow::default()
+        };
+        store.finalize_brief_run(&run_id, &[item], &context, "ok", tick)?;
+        if index != 1 && index < 32 {
+            let plan = delivery_plan(&run_id, "body", Vec::new());
+            store.insert_delivery_plan(&plan)?;
+            store.insert_delivery(&plan)?;
+        }
+    }
+    let oldest = store.run_detail("run-00")?.context("oldest delivered")?;
+    assert!(
+        oldest.items.is_empty(),
+        "old delivered run kept brief_run_item rows"
+    );
+    assert_eq!(
+        oldest.summary.message.as_deref(),
+        Some("body"),
+        "pruning damaged delivery history"
+    );
+    assert_eq!(
+        store
+            .run_detail("run-01")?
+            .context("undelivered")?
+            .items
+            .len(),
+        1,
+        "pruned undelivered run items"
+    );
+    assert_eq!(
+        store.run_detail("run-31")?.context("recent")?.items.len(),
+        1,
+        "pruned recent run items"
     );
     Ok(())
 }

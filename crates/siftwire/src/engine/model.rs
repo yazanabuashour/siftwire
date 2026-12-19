@@ -1,4 +1,8 @@
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+use crate::storage::HttpCacheUpdate;
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FetchedItem {
     pub title: String,
     pub summary: String,
@@ -12,4 +16,6 @@ pub struct FetchedItem {
 pub struct FetchOutput {
     pub items: Vec<FetchedItem>,
     pub sports_updates: Vec<crate::contract::SportsUpdate>,
+    pub not_modified_cache_key: Option<String>,
+    pub cache_update: Option<HttpCacheUpdate>,
 }

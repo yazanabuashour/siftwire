@@ -22,6 +22,8 @@ attempt_stderr="$state_root/run-brief.stderr"
 
 # Delivery can be complete here, so this status names only an unfinished Notes copy.
 notes_incomplete_status=69
+# Keep 60 recent run directories (~30 days at 2 runs/day) after clean scheduled runs.
+run_retention_limit=60
 
 # Mailgate loads the Resend key in its own process.
 unset RESEND_API_KEY RESENT_API_KEY \
@@ -113,6 +115,24 @@ publish_to_notes() {
     '{api_url:$api_url,public_url:$public_url,token_file:$token_file,start_date:$start_date}')" || return
   printf '%s\n' "$request" | SIFTWIRE_DATABASE_PATH="$database_path" "$siftwire_bin" notes publish \
     >"$run_dir/publication.json" 2>"$run_dir/publication.stderr"
+}
+
+prune_old_runs() {
+  local kept=0 path real_run_root
+  [[ -d $run_root && ! -L $run_root ]] || return 0
+  real_run_root="$(realpath -- "$run_root")" || return 0
+  while IFS= read -r -d '' path; do
+    [[ $path == "$run_dir" ]] && continue
+    [[ -d $path && ! -L $path ]] || continue
+    kept=$((kept + 1))
+    if ((kept >= run_retention_limit)); then
+      rm -rf -- "$path" || true
+    fi
+  done < <(
+    find "$real_run_root" -mindepth 1 -maxdepth 1 -type d -name 'run.*' -printf '%T@ %p\0' 2>/dev/null |
+      LC_ALL=C sort -z -rn |
+      sed -z 's/^[^ ]* //'
+  )
 }
 
 send_email() {
@@ -475,6 +495,9 @@ else
     if ! publish_to_notes; then
       printf 'siftwire automation: Notes publication is incomplete; delivery was not gated and the next run retries it\n' >&2
       ((status != 0)) || status=$notes_incomplete_status
+    fi
+    if ((status == 0)); then
+      prune_old_runs || true
     fi
     printf 'siftwire automation: retained evidence: %s\n' "$run_dir" >&2
     exit "$status"

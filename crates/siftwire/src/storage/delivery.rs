@@ -127,23 +127,43 @@ impl Store {
             return existing_delivery(transaction, run_id, message);
         }
         let delivered_at = self.timestamp();
+        let delivered_at_text = format_timestamp(delivered_at);
         transaction
             .execute(
                 "INSERT INTO delivery (run_id, message, delivered_at) VALUES (?1, ?2, ?3)",
-                params![run_id, message, format_timestamp(delivered_at)],
+                params![run_id, message, delivered_at_text],
             )
             .with_context(|| format!("insert delivery for run {run_id}"))?;
         let delivery_id = transaction.last_insert_rowid();
         let mut items = Vec::with_capacity(plan.items.len());
-        for item in &plan.items {
-            let item = StoredSentItem {
-                title: item.title.clone(),
-                url: item.url.clone(),
-                kind: item.kind.clone(),
-                sent_at: delivered_at,
-            };
-            insert_sent_item(&transaction, delivery_id, run_id, &item)?;
-            items.push(item);
+        if !plan.items.is_empty() {
+            let mut statement = transaction
+                .prepare_cached(
+                    "INSERT INTO sent_item \
+                     (delivery_id, run_id, title, url, kind, title_key, sent_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .context("prepare sent item insert")?;
+            for item in &plan.items {
+                let stored = StoredSentItem {
+                    title: item.title.clone(),
+                    url: item.url.clone(),
+                    kind: item.kind.clone(),
+                    sent_at: delivered_at,
+                };
+                statement
+                    .execute(params![
+                        delivery_id,
+                        run_id,
+                        stored.title,
+                        stored.url,
+                        stored.kind,
+                        normalize_title_key(&stored.title),
+                        delivered_at_text,
+                    ])
+                    .with_context(|| format!("insert sent item for run {run_id}"))?;
+                items.push(stored);
+            }
         }
         transaction
             .execute(
@@ -185,31 +205,6 @@ fn existing_delivery(
     Ok(items)
 }
 
-fn insert_sent_item(
-    transaction: &Transaction<'_>,
-    delivery_id: i64,
-    run_id: &str,
-    item: &StoredSentItem,
-) -> Result<()> {
-    transaction
-        .execute(
-            "INSERT INTO sent_item \
-             (delivery_id, run_id, title, url, kind, title_key, sent_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                delivery_id,
-                run_id,
-                item.title,
-                item.url,
-                item.kind,
-                normalize_title_key(&item.title),
-                format_timestamp(item.sent_at),
-            ],
-        )
-        .with_context(|| format!("insert sent item for run {run_id}"))?;
-    Ok(())
-}
-
 fn sent_items_for_delivery(
     transaction: &Transaction<'_>,
     delivery_id: i64,
@@ -244,16 +239,21 @@ fn sent_items_for_delivery(
 /// Produces the normalized key used for sent-title deduplication.
 #[must_use]
 pub fn normalize_title_key(text: &str) -> String {
-    let mut normalized = String::new();
-    let mut previous_space = false;
-    for character in text.trim().to_lowercase().chars() {
-        if character.is_ascii_lowercase() || character.is_ascii_digit() {
-            normalized.push(character);
-            previous_space = false;
-        } else if !previous_space {
-            normalized.push(' ');
-            previous_space = true;
+    let trimmed = text.trim();
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut pending_space = false;
+    for character in trimmed.chars() {
+        for lower in character.to_lowercase() {
+            if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+                if pending_space && !normalized.is_empty() {
+                    normalized.push(' ');
+                }
+                normalized.push(lower);
+                pending_space = false;
+            } else {
+                pending_space = true;
+            }
         }
     }
-    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+    normalized
 }

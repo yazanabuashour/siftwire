@@ -34,6 +34,7 @@ pub use run_items::{
     RUN_ITEM_ANNOTATION, RUN_ITEM_CANDIDATE, RUN_ITEM_DROPPED, RUN_ITEM_MUST_INCLUDE, RunDetail,
     RunItemRow, RunSummary,
 };
+pub use state::{HttpCacheUpdate, HttpValidator};
 
 pub const RUNTIME_CONFIG_MAX_DELIVERY_ITEMS: &str = "max_delivery_items";
 pub const RUNTIME_CONFIG_READER_PRIORITIES: &str = "reader_priorities";

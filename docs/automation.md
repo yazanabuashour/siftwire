@@ -173,8 +173,10 @@ than overwrite the note. Restore the block from Notes history, then retry.
 
 ## Inspect a run
 
-Scheduled runs keep a private directory under `runs/`, on success and failure,
-with no automatic cleanup. The launcher prints the path as `retained evidence`.
+Scheduled runs keep a private directory under `runs/` on success and failure.
+After a clean scheduled completion, the launcher prunes older `run.*`
+directories beyond the most recent 60 runs. The launcher prints the current run
+path as `retained evidence`.
 
 | File                                                | Contents                                     |
 | --------------------------------------------------- | -------------------------------------------- |

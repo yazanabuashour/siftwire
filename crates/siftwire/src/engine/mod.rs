@@ -14,7 +14,7 @@ mod schedule;
 mod selection;
 
 pub use dedup::{CollectedItem, cap_candidates_per_source, classify};
-pub use fetcher::Fetcher;
+pub use fetcher::{Fetcher, source_fetch_host};
 pub use forum::suppress_delivered_forum_threads;
 pub use health::{
     add_recurring_failure_warnings, brief_summary, build_health_footnote, enabled_source_keys,

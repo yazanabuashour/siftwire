@@ -4,6 +4,7 @@ mod state;
 
 use std::cmp::Reverse;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -22,15 +23,13 @@ use crate::storage::Store;
 use self::outbox::OutboxContext;
 use self::selector::{SelectContext, SelectionMode};
 use self::state::{ACTIVE_JOB_SCHEMA, ActiveJob, StatePaths};
-use super::{brief, notes};
+use super::brief;
 
 const RENDER_PROMPT: &str = include_str!("../../../automation/siftwire-render.md");
 const PROMPT_FILE: &str = "siftwire-render.md";
 
 const EXIT_FAILURE_CODE: u8 = 1;
 const EXIT_USAGE: u8 = 64;
-// Delivery can be complete here, so this status names only an unfinished Notes copy.
-const EXIT_NOTES_INCOMPLETE: u8 = 69;
 const EXIT_SOFTWARE: u8 = 70;
 const EXIT_TEMPFAIL: u8 = 75;
 const EXIT_COMMAND_NOT_FOUND: u8 = 127;
@@ -192,7 +191,6 @@ fn run_replay(
 }
 
 fn run_scheduled(embedded_prompt: &Path) -> ExitCode {
-    let notes_request = read_notes_request();
     let prepared = match prepare_scheduled_host(embedded_prompt) {
         Ok(host) => host,
         Err(error) => {
@@ -207,13 +205,7 @@ fn run_scheduled(embedded_prompt: &Path) -> ExitCode {
             error.code
         }
     };
-    finish_run(
-        status,
-        &prepared.run_dir,
-        &prepared.state_paths.run_root,
-        &prepared.db_paths.database_path,
-        notes_request.as_ref(),
-    )
+    finish_run(status, &prepared.run_dir, &prepared.state_paths.run_root)
 }
 
 struct ScheduledHost {
@@ -301,7 +293,7 @@ fn run_scheduled_body(host: &ScheduledHost) -> Result<(), AutomationError> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let outbox_digest = notes::sha256_hex(&siftwire_run_id);
+    let outbox_digest = sha256_hex(&siftwire_run_id);
     let sent_outbox = host
         .state_paths
         .sent_dir
@@ -529,21 +521,7 @@ fn validate_prepared_result(result: &BriefResult, expected_run_id: &str) -> bool
         && !result.text.is_empty()
 }
 
-fn finish_run(
-    mut status: u8,
-    run_dir: &Path,
-    run_root: &Path,
-    database_path: &str,
-    notes_request: Option<&notes::Request>,
-) -> ExitCode {
-    if !publish_to_notes(database_path, run_dir, notes_request) {
-        eprintln!(
-            "siftwire automation: Notes publication is incomplete; delivery was not gated and the next run retries it"
-        );
-        if status == 0 {
-            status = EXIT_NOTES_INCOMPLETE;
-        }
-    }
+fn finish_run(status: u8, run_dir: &Path, run_root: &Path) -> ExitCode {
     if status == 0 {
         prune_old_runs(run_root, run_dir);
     }
@@ -552,34 +530,6 @@ fn finish_run(
         run_dir.display()
     );
     ExitCode::from(status)
-}
-
-fn publish_to_notes(
-    database_path: &str,
-    run_dir: &Path,
-    notes_request: Option<&notes::Request>,
-) -> bool {
-    let Some(request) = notes_request else {
-        return true;
-    };
-    let pub_out = run_dir.join("publication.json");
-    let pub_err = run_dir.join("publication.stderr");
-    let outcome = Store::open(database_path).and_then(|store| notes::publish(&store, request));
-    match outcome {
-        Ok(report) => {
-            let finished = report.pending.is_empty();
-            let _stderr_write = state::write_atomic(&pub_err, b"");
-            state::write_json_atomic(&pub_out, &report).is_ok() && finished
-        }
-        Err(error) => {
-            let _out_write = state::write_atomic(&pub_out, b"");
-            let _err_write = state::write_atomic(
-                &pub_err,
-                format!("publish to Notes: {error:#}\n").as_bytes(),
-            );
-            false
-        }
-    }
 }
 
 fn prune_old_runs(run_root: &Path, current_run_dir: &Path) {
@@ -626,23 +576,6 @@ fn prune_old_runs(run_root: &Path, current_run_dir: &Path) {
     {
         let _removed = fs::remove_dir_all(old_path);
     }
-}
-
-fn read_notes_request() -> Option<notes::Request> {
-    let api_url = env::var("SIFTWIRE_NOTES_API_URL").unwrap_or_default();
-    let public_url = env::var("SIFTWIRE_NOTES_PUBLIC_URL").unwrap_or_default();
-    let token_file = env::var("SIFTWIRE_NOTES_TOKEN_FILE").unwrap_or_default();
-    let start_date = env::var("SIFTWIRE_NOTES_START_DATE").unwrap_or_default();
-    if api_url.is_empty() && public_url.is_empty() && token_file.is_empty() && start_date.is_empty()
-    {
-        return None;
-    }
-    Some(notes::Request {
-        api_url,
-        public_url,
-        token_file,
-        start_date,
-    })
 }
 
 fn resolve_state_paths() -> Result<StatePaths> {
@@ -785,19 +718,20 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-// Mailgate loads the Resend key in its own process; Notes config stays out of child envs.
+// Mailgate loads the Resend key in its own process, so keep it out of child environments.
 pub(super) fn scrub_child_env(command: &mut Command) {
     command
         .env_remove("RESEND_API_KEY")
         .env_remove("RESENT_API_KEY");
-    for (key, _value) in env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|name| name.starts_with("SIFTWIRE_NOTES_"))
-        {
-            command.env_remove(key);
-        }
+}
+
+fn sha256_hex(text: &str) -> String {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    let mut hex = String::with_capacity(digest.as_ref().len().saturating_mul(2));
+    for byte in digest.as_ref() {
+        let _ignored = write!(hex, "{byte:02x}");
     }
+    hex
 }
 
 pub(super) fn now_utc_z() -> String {
@@ -817,7 +751,16 @@ mod tests {
     use anyhow::Result;
     use tempfile::TempDir;
 
-    use super::{RUN_RETENTION_LIMIT, prune_old_runs};
+    use super::{RUN_RETENTION_LIMIT, prune_old_runs, sha256_hex};
+
+    #[test]
+    fn sha256_matches_the_published_test_vector() {
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "SHA-256 test vector mismatch"
+        );
+    }
 
     #[test]
     fn prune_old_runs_keeps_sixty_newest_including_current_and_ignores_other_entries() -> Result<()>

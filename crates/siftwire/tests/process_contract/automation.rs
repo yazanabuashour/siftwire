@@ -11,17 +11,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::notes::{FakeNotes, TOKEN as NOTES_TOKEN, sha256};
 use super::{BINARY, invoke_cli_json, invoke_json, rss_date, text};
 
 const PROMPT: &str = include_str!("../../automation/siftwire-render.md");
 
 const FAKE_AGENT_RUN: &str = r#"#!/bin/sh
 set -eu
-if [ -n "${RESEND_API_KEY+x}" ] || [ -n "${RESENT_API_KEY+x}" ] ||
-   [ -n "${SIFTWIRE_NOTES_TOKEN_FILE+x}" ] || [ -n "${SIFTWIRE_NOTES_API_URL+x}" ] ||
-   [ -n "${SIFTWIRE_NOTES_PUBLIC_URL+x}" ] || [ -n "${SIFTWIRE_NOTES_START_DATE+x}" ] ||
-   [ -n "${SIFTWIRE_NOTES_EXTRA+x}" ]; then
+if [ -n "${RESEND_API_KEY+x}" ] || [ -n "${RESENT_API_KEY+x}" ]; then
   echo "leaked sensitive env into agent-run" >&2
   exit 91
 fi
@@ -69,10 +65,7 @@ fi
 
 const FAKE_MAILGATE: &str = r#"#!/bin/sh
 set -eu
-if [ -n "${RESEND_API_KEY+x}" ] || [ -n "${RESENT_API_KEY+x}" ] ||
-   [ -n "${SIFTWIRE_NOTES_TOKEN_FILE+x}" ] || [ -n "${SIFTWIRE_NOTES_API_URL+x}" ] ||
-   [ -n "${SIFTWIRE_NOTES_PUBLIC_URL+x}" ] || [ -n "${SIFTWIRE_NOTES_START_DATE+x}" ] ||
-   [ -n "${SIFTWIRE_NOTES_EXTRA+x}" ]; then
+if [ -n "${RESEND_API_KEY+x}" ] || [ -n "${RESENT_API_KEY+x}" ]; then
   echo "leaked sensitive env into mailgate" >&2
   exit 92
 fi
@@ -511,7 +504,6 @@ fn automation_scheduled_end_to_end_delivers_confirms_and_isolates_env() -> Resul
         &[
             ("RESEND_API_KEY", "secret-resend"),
             ("RESENT_API_KEY", "secret-resent"),
-            ("SIFTWIRE_NOTES_EXTRA", "secret-extra-notes"),
             ("SIFTWIRE_RENDER_PROMPT", "/nonexistent/custom-prompt.md"),
             ("TEST_AGENT_PWD_CAPTURE", &pwd_capture.to_string_lossy()),
             ("TEST_AGENT_INPUT_CAPTURE", &input_capture.to_string_lossy()),
@@ -648,10 +640,6 @@ fn verify_scheduled_delivery(
     assert!(
         !harness.state.join("run-brief-attempt.json").exists(),
         "run-brief-attempt.json was not cleared"
-    );
-    assert!(
-        !run_dir.join("publication.json").exists(),
-        "publication.json created when Notes disabled"
     );
 
     let sent_record = read_json(&sent)?;
@@ -1254,77 +1242,6 @@ fn automation_outbox_retries_confirmation_without_resending_email() -> Result<()
 }
 
 #[test]
-fn automation_notes_publication_exit_69_retry_and_token_isolation() -> Result<()> {
-    let harness = AutomationHarness::new()?;
-    harness.init_db()?;
-    harness.set_news_feed("notes.xml", &[("Story", "https://example.test/n")])?;
-
-    let notes = FakeNotes::start()?;
-    let token_path = harness.temp.path().join("notes.token");
-    fs::write(&token_path, format!("{NOTES_TOKEN}\n"))?;
-    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600))?;
-    let token_str = token_path.to_string_lossy().into_owned();
-    let send_count = harness.temp.path().join("notes-send.count");
-    let send_count_str = send_count.to_string_lossy().into_owned();
-
-    notes.set_fail_next_read(true);
-    let notes_env = [
-        ("SIFTWIRE_NOTES_API_URL", notes.url()),
-        ("SIFTWIRE_NOTES_PUBLIC_URL", "https://notes.test"),
-        ("SIFTWIRE_NOTES_TOKEN_FILE", token_str.as_str()),
-        ("SIFTWIRE_NOTES_START_DATE", "2020-01-01"),
-        ("TEST_MAILGATE_SEND_COUNT", send_count_str.as_str()),
-    ];
-    let failed_notes = harness.run(&[], &notes_env)?;
-    assert_eq!(
-        failed_notes.status.code(),
-        Some(69),
-        "Notes failure after clean email must exit 69: {failed_notes:?}"
-    );
-    let stderr = text(&failed_notes.stderr);
-    assert!(
-        stderr.contains("Notes publication is incomplete; delivery was not gated"),
-        "{stderr}"
-    );
-    assert!(
-        !stderr.contains(NOTES_TOKEN),
-        "Notes token leaked to stderr"
-    );
-    assert_eq!(line_count(&send_count), 1, "email should have been sent");
-    let run_dir = retained_evidence_dir(&failed_notes)?;
-    assert!(
-        fs::read_to_string(run_dir.join("publication.stderr"))?.contains("fixture outage"),
-        "publication.stderr missing outage cause"
-    );
-
-    harness.set_stale_news_feed("notes-stale.xml")?;
-    let retried = harness.run(&[], &notes_env)?;
-    assert!(
-        retried.status.success(),
-        "Notes retry failed: {}",
-        text(&retried.stderr)
-    );
-    assert_eq!(line_count(&send_count), 1, "email must not resend on retry");
-    assert_eq!(notes.commits(), 1, "Notes edition should publish once");
-
-    harness.set_news_feed("notes-2.xml", &[("Story 2", "https://example.test/n2")])?;
-    notes.set_fail_next_read(true);
-    let mut both_fail_env = notes_env.to_vec();
-    both_fail_env.push(("TEST_MAILGATE_REJECT", "1"));
-    let both_failed = harness.run(&[], &both_fail_env)?;
-    assert_eq!(
-        both_failed.status.code(),
-        Some(1),
-        "delivery failure must stay exit 1 even when Notes also fails"
-    );
-    assert!(
-        !contains_secret_recursively(&harness.state, NOTES_TOKEN)?,
-        "Notes token reached durable state"
-    );
-    Ok(())
-}
-
-#[test]
 fn automation_replay_mode_is_isolated_and_supports_prompt_override() -> Result<()> {
     let harness = AutomationHarness::new()?;
     let brief_path = harness.temp.path().join("saved-brief.json");
@@ -1444,22 +1361,11 @@ fn verify_replay_edge_cases(
     Ok(())
 }
 
-fn contains_secret_recursively(root: &Path, secret: &str) -> Result<bool> {
-    if !root.exists() {
-        return Ok(false);
+fn sha256(text: &str) -> String {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    let mut hex = String::with_capacity(digest.as_ref().len().saturating_mul(2));
+    for byte in digest.as_ref() {
+        let _ignored = write!(hex, "{byte:02x}");
     }
-    for entry in fs::read_dir(root)? {
-        let path = entry?.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_dir() {
-            if contains_secret_recursively(&path, secret)? {
-                return Ok(true);
-            }
-        } else if metadata.is_file()
-            && fs::read_to_string(&path).is_ok_and(|contents| contents.contains(secret))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    hex
 }

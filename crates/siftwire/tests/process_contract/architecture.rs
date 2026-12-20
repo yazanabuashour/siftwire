@@ -9,7 +9,6 @@ fn config_preserves_raw_sources_cursors_and_historical_reporting() -> Result<()>
         .to_string_lossy()
         .into_owned();
     let args = ["config", "--db", &database];
-    let environment = BTreeMap::new();
     let configured = invoke_json(
         &args,
         &json!({"action":"upsert_source", "source": {
@@ -19,7 +18,6 @@ fn config_preserves_raw_sources_cursors_and_historical_reporting() -> Result<()>
             "outlet_extraction":"title_suffix",
             "release_url_prefixes":["https://example.test/releases/"]
         }}),
-        &environment,
     )?;
     assert_eq!(
         configured.pointer("/source_reporting/feed"),
@@ -31,9 +29,8 @@ fn config_preserves_raw_sources_cursors_and_historical_reporting() -> Result<()>
     invoke_json(
         &args,
         &json!({"action":"set_brief_options", "max_delivery_items":8}),
-        &environment,
     )?;
-    let inspected = invoke_json(&args, &json!({"action":"inspect_config"}), &environment)?;
+    let inspected = invoke_json(&args, &json!({"action":"inspect_config"}))?;
     assert_eq!(
         inspected.pointer("/sources/0"),
         Some(&source),
@@ -45,11 +42,7 @@ fn config_preserves_raw_sources_cursors_and_historical_reporting() -> Result<()>
         ("threshold".to_owned(), json!("high")),
         ("priority_rank".to_owned(), json!(i64::MAX)),
     ]);
-    let updated = invoke_json(
-        &args,
-        &json!({"action":"upsert_source", "source":renamed}),
-        &environment,
-    )?;
+    let updated = invoke_json(&args, &json!({"action":"upsert_source", "source":renamed}))?;
     assert_eq!(
         updated.pointer("/source_reporting/feed"),
         Some(&json!("major"))
@@ -60,10 +53,7 @@ fn config_preserves_raw_sources_cursors_and_historical_reporting() -> Result<()>
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert_eq!(cursor, ("identity".to_owned(), "feed-identity".to_owned()));
-    let detail = invoke_cli_json(
-        &["runs", "show", "old", "--json", "--db", &database],
-        &environment,
-    )?;
+    let detail = invoke_cli_json(&["runs", "show", "old", "--json", "--db", &database])?;
     assert_eq!(
         detail.pointer("/must_include/0/reporting"),
         Some(&json!("required"))
@@ -80,17 +70,16 @@ fn config_preserves_raw_sources_cursors_and_historical_reporting() -> Result<()>
         detail.pointer("/must_include/0/delivery_status"),
         Some(&json!("not_delivered"))
     );
-    let before_rejection = invoke_json(&args, &json!({"action":"inspect_config"}), &environment)?;
+    let before_rejection = invoke_json(&args, &json!({"action":"inspect_config"}))?;
     let rejected = invoke_json(
         &args,
         &json!({"action":"replace_outlet_policies", "outlets":[
             {"name":"First", "aliases":["Example.com"], "policy":"allow", "enabled":true},
             {"name":"Second", "aliases":["example.news"], "policy":"block", "enabled":true}
         ]}),
-        &environment,
     )?;
     assert_eq!(rejected.get("rejected"), Some(&json!(true)));
-    let preserved = invoke_json(&args, &json!({"action":"inspect_config"}), &environment)?;
+    let preserved = invoke_json(&args, &json!({"action":"inspect_config"}))?;
     assert_eq!(preserved.get("outlets"), before_rejection.get("outlets"));
     Ok(())
 }
@@ -103,7 +92,6 @@ fn required_items_leave_the_shared_news_and_forum_allowance_intact() -> Result<(
         .join("sections.sqlite")
         .to_string_lossy()
         .into_owned();
-    let environment = BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]);
     for (key, section, threshold) in [
         ("blog", "blogs", "always"),
         ("news", "technology", "medium"),
@@ -118,24 +106,21 @@ fn required_items_leave_the_shared_news_and_forum_allowance_intact() -> Result<(
             ),
         )?;
         let url = url::Url::from_file_path(&feed).map_err(|()| anyhow::anyhow!("fixture URL"))?;
-        invoke_json(
+        invoke_fixture(
             &["config", "--db", &database],
             &json!({"action":"upsert_source", "source":{
                 "key":key, "label":key, "kind":"rss", "url":url, "section":section,
                 "threshold":threshold, "enabled":true
             }}),
-            &environment,
         )?;
     }
     invoke_json(
         &["config", "--db", &database],
         &json!({"action":"set_brief_options", "max_delivery_items":2}),
-        &environment,
     )?;
-    let run: RunResult = decode(invoke_json(
+    let run: RunResult = decode(invoke_fixture(
         &["brief", "--db", &database],
         &json!({"action":"run_brief"}),
-        &environment,
     )?)?;
     assert_eq!(run.must_include.len(), 1);
     assert_eq!(
@@ -146,12 +131,10 @@ fn required_items_leave_the_shared_news_and_forum_allowance_intact() -> Result<(
     invoke_json(
         &["config", "--db", &database],
         &json!({"action":"set_brief_options", "max_delivery_items":1}),
-        &environment,
     )?;
     let prepared: DeliveryResult = decode(invoke_json(
         &["brief", "--db", &database],
         &json!({"action":"prepare_delivery", "run_id":run.run_id, "candidate_indexes":[0,1]}),
-        &environment,
     )?)?;
     assert!(
         !prepared.rejected,
@@ -177,7 +160,6 @@ fn mixed_rss_release_routing_preserves_saved_sections_and_optional_limits() -> R
         .join("routing.sqlite")
         .to_string_lossy()
         .into_owned();
-    let environment = BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]);
     let config_args = ["config", "--db", &database];
     let brief_args = ["brief", "--db", &database];
     let feed = temp.path().join("mixed.xml");
@@ -193,7 +175,7 @@ fn mixed_rss_release_routing_preserves_saved_sections_and_optional_limits() -> R
         ),
     )?;
     let url = url::Url::from_file_path(&feed).map_err(|()| anyhow::anyhow!("fixture URL"))?;
-    let configured = invoke_json(
+    let configured = invoke_fixture(
         &config_args,
         &json!({"action":"upsert_source","source":{
             "key":"project","label":"Project","kind":"rss","url":url,
@@ -203,18 +185,12 @@ fn mixed_rss_release_routing_preserves_saved_sections_and_optional_limits() -> R
                 "https://example.test/project/security/"
             ]
         }}),
-        &environment,
     )?;
     invoke_json(
         &config_args,
         &json!({"action":"set_brief_options","max_delivery_items":2}),
-        &environment,
     )?;
-    let run: RunResult = decode(invoke_json(
-        &brief_args,
-        &json!({"action":"run_brief"}),
-        &environment,
-    )?)?;
+    let run: RunResult = decode(invoke_fixture(&brief_args, &json!({"action":"run_brief"}))?)?;
     assert_eq!(run.candidate_slots, 2);
     assert!(run.must_include.is_empty());
     assert_eq!(run.candidates.len(), 3);
@@ -234,15 +210,13 @@ fn mixed_rss_release_routing_preserves_saved_sections_and_optional_limits() -> R
         ("release_url_prefixes".to_owned(), json!([])),
         ("section".to_owned(), json!("blogs")),
     ]);
-    invoke_json(
+    invoke_fixture(
         &config_args,
         &json!({"action":"upsert_source","source":source}),
-        &environment,
     )?;
     let rejected: DeliveryResult = decode(invoke_json(
         &brief_args,
         &json!({"action":"prepare_delivery","run_id":run.run_id,"candidate_indexes":[0,1,2]}),
-        &environment,
     )?)?;
     assert!(rejected.rejected);
     assert!(rejected.rejection_reason.contains("optional limit is 2"));
@@ -256,7 +230,6 @@ fn mixed_rss_release_routing_preserves_saved_sections_and_optional_limits() -> R
     let prepared: DeliveryResult = decode(invoke_json(
         &brief_args,
         &json!({"action":"prepare_delivery","run_id":run.run_id,"candidate_indexes":indexes}),
-        &environment,
     )?)?;
     assert!(!prepared.rejected);
     assert_eq!(
@@ -273,11 +246,7 @@ fn mixed_rss_release_routing_preserves_saved_sections_and_optional_limits() -> R
     Ok(())
 }
 
-fn configure_annotation_sources(
-    temp: &TempDir,
-    database: &str,
-    environment: &BTreeMap<&str, &str>,
-) -> Result<()> {
+fn configure_annotation_sources(temp: &TempDir, database: &str) -> Result<()> {
     let feed = temp.path().join("feed.xml");
     fs::write(
         &feed,
@@ -288,14 +257,13 @@ fn configure_annotation_sources(
     )?;
     let feed_url = url::Url::from_file_path(&feed).map_err(|()| anyhow::anyhow!("fixture URL"))?;
     let args = ["config", "--db", database];
-    invoke_json(
+    invoke_fixture(
         &args,
         &json!({"action":"upsert_source", "source": {
             "key":"retained", "label":"Recorded retained", "kind":"rss", "url":feed_url,
             "section":"technology", "threshold":"medium", "enabled":true,
             "outlet_extraction":"title_suffix"
         }}),
-        environment,
     )?;
     invoke_json(
         &args,
@@ -304,7 +272,6 @@ fn configure_annotation_sources(
             {"name":"Watched","policy":"watch","enabled":true},
             {"name":"Blocked","policy":"block","enabled":true}
         ]}),
-        environment,
     )?;
     Ok(())
 }
@@ -317,21 +284,16 @@ fn run_annotations_distinguish_retained_and_dropped_with_recorded_labels() -> Re
         .join("annotations.sqlite")
         .to_string_lossy()
         .into_owned();
-    let environment = BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]);
-    configure_annotation_sources(&temp, &database, &environment)?;
-    let run = invoke_json(
+    configure_annotation_sources(&temp, &database)?;
+    let run = invoke_fixture(
         &["brief", "--db", &database],
         &json!({"action":"run_brief","dry_run":false}),
-        &environment,
     )?;
     let run_id = run
         .get("run_id")
         .and_then(serde_json::Value::as_str)
         .context("run ID")?;
-    let detail = invoke_cli_json(
-        &["runs", "show", run_id, "--json", "--db", &database],
-        &environment,
-    )?;
+    let detail = invoke_cli_json(&["runs", "show", run_id, "--json", "--db", &database])?;
     let annotations = detail
         .get("annotations")
         .and_then(serde_json::Value::as_array)
@@ -372,10 +334,7 @@ fn run_annotations_distinguish_retained_and_dropped_with_recorded_labels() -> Re
     assert_eq!(drops.len(), 1, "Block excludes its matched item");
     let db = rusqlite::Connection::open(&database)?;
     db.execute_batch("UPDATE brief_source SET label = 'Current label';")?;
-    let reread = invoke_cli_json(
-        &["runs", "show", run_id, "--json", "--db", &database],
-        &environment,
-    )?;
+    let reread = invoke_cli_json(&["runs", "show", run_id, "--json", "--db", &database])?;
     assert_eq!(reread.get("dropped"), detail.get("dropped"));
     assert_eq!(reread.get("annotations"), detail.get("annotations"));
     assert_eq!(
@@ -398,20 +357,13 @@ fn archive_cli_pages_past_default_chunk_and_keeps_search_literal() -> Result<()>
         .join("pages.sqlite")
         .to_string_lossy()
         .into_owned();
-    invoke_json(
-        &["config", "--db", &database],
-        &json!({"action":"init"}),
-        &BTreeMap::new(),
-    )?;
+    invoke_json(&["config", "--db", &database], &json!({"action":"init"}))?;
     let db = rusqlite::Connection::open(&database)?;
     // One more than the documented default chunk proves that it is not a cap.
     for index in 0..21 {
         db.execute("INSERT INTO brief_run (id,started_at,dry_run,status,summary) VALUES (?1,'2026-01-01T00:00:00Z',0,'ok','--db')", [format!("run-{index:02}")])?;
     }
-    let first = invoke_cli_json(
-        &["runs", "list", "--json", "--db", &database],
-        &BTreeMap::new(),
-    )?;
+    let first = invoke_cli_json(&["runs", "list", "--json", "--db", &database])?;
     assert_eq!(
         first
             .get("runs")
@@ -424,23 +376,16 @@ fn archive_cli_pages_past_default_chunk_and_keeps_search_literal() -> Result<()>
         .get("next_before")
         .and_then(serde_json::Value::as_str)
         .context("cursor")?;
-    let second = invoke_cli_json(
-        &[
-            "runs", "list", "--json", "--before", before, "--search", "--db", "--db", &database,
-        ],
-        &BTreeMap::new(),
-    )?;
+    let second = invoke_cli_json(&[
+        "runs", "list", "--json", "--before", before, "--search", "--db", "--db", &database,
+    ])?;
     assert_eq!(second.pointer("/runs/0/run_id"), Some(&json!("run-00")));
     assert_eq!(second.get("next_before"), Some(&serde_json::Value::Null));
-    let delivered = invoke_cli_json(
-        &["runs", "list", "--json", "--delivered", "--db", &database],
-        &BTreeMap::new(),
-    )?;
+    let delivered = invoke_cli_json(&["runs", "list", "--json", "--delivered", "--db", &database])?;
     assert_eq!(delivered.get("runs"), Some(&json!([])));
     let unknown = invoke(
         &["runs", "show", "unknown", "--json", "--db", &database],
         None,
-        &BTreeMap::new(),
     )?;
     assert_eq!(unknown.status.code(), Some(1));
     assert_eq!(unknown.stdout, b"");

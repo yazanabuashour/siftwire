@@ -1,7 +1,0 @@
-{
-  "extends": "./tsconfig.base.json",
-  "compilerOptions": {
-    "skipLibCheck": true
-  },
-  "include": ["oxlint.config.ts", "tools/agent-eval/**/*.ts"]
-}

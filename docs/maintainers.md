@@ -6,7 +6,7 @@ for the production `siftwire` runner and its single-file skill.
 
 Keep `skills/siftwire/SKILL.md` thin. Before expanding it substantially, check
 whether the detail belongs in an existing runner action, a new narrow
-runner-owned workflow action, compact runner help, or maintainer or eval docs. If
+runner-owned workflow action, compact runner help, or maintainer docs. If
 temporary skill text is still needed, explain why runner JSON results,
 rejections, and caller judgment are insufficient, and document follow-up work
 to remove or replace that text. Do not repair routine brief or configuration UX

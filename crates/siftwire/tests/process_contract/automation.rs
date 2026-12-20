@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
@@ -11,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{BINARY, invoke_cli_json, invoke_json, rss_date, text};
+use super::{fixture_runner, invoke_cli_json, invoke_fixture, invoke_json, rss_date, text};
 
 const PROMPT: &str = include_str!("../../automation/siftwire-render.md");
 
@@ -104,6 +103,7 @@ struct AutomationHarness {
     runs: PathBuf,
     database: PathBuf,
     mailgate: PathBuf,
+    binary: &'static str,
 }
 
 impl AutomationHarness {
@@ -128,16 +128,13 @@ impl AutomationHarness {
             runs,
             database,
             mailgate,
+            binary: fixture_runner()?,
         })
     }
 
     fn init_db(&self) -> Result<()> {
         let db = self.database.to_string_lossy().into_owned();
-        invoke_json(
-            &["config", "--db", &db],
-            &json!({"action": "init"}),
-            &BTreeMap::new(),
-        )?;
+        invoke_json(&["config", "--db", &db], &json!({"action": "init"}))?;
         Ok(())
     }
 
@@ -176,8 +173,7 @@ impl AutomationHarness {
         threshold: &str,
     ) -> Result<()> {
         let db = self.database.to_string_lossy().into_owned();
-        let env = BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]);
-        invoke_json(
+        invoke_fixture(
             &["config", "--db", &db],
             &json!({
                 "action": "upsert_source",
@@ -191,7 +187,6 @@ impl AutomationHarness {
                     "enabled": true
                 }
             }),
-            &env,
         )?;
         Ok(())
     }
@@ -218,13 +213,12 @@ impl AutomationHarness {
         invoke_json(
             &["config", "--db", &db],
             &json!({"action": "set_brief_options", "reader_priorities": priorities}),
-            &BTreeMap::new(),
         )?;
         Ok(())
     }
 
     fn command(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
-        let mut command = Command::new(BINARY);
+        let mut command = Command::new(self.binary);
         let path = format!("{}:/usr/bin:/bin", self.bin.display());
         command
             .arg("automation")
@@ -236,7 +230,6 @@ impl AutomationHarness {
             .env("SIFTWIRE_STATE_DIR", &self.state)
             .env("SIFTWIRE_RUN_ROOT", &self.runs)
             .env("MAILGATE_BIN", &self.mailgate)
-            .env("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -435,7 +428,7 @@ fn automation_preflight_installs_prompt_guards_deps_and_uses_xdg_defaults() -> R
             .checked_sub(jiff::SignedDuration::from_hours(48))
             .context("stale time")?,
     )?;
-    invoke_json(
+    invoke_fixture(
         &["config", "--db", &xdg_db_str],
         &json!({
             "action": "upsert_source",
@@ -444,10 +437,9 @@ fn automation_preflight_installs_prompt_guards_deps_and_uses_xdg_defaults() -> R
                 "section": "technology", "threshold": "medium", "enabled": true
             }
         }),
-        &BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]),
     )?;
     let path = format!("{}:/usr/bin:/bin", harness.bin.display());
-    let xdg_output = Command::new(BINARY)
+    let xdg_output = Command::new(harness.binary)
         .arg("automation")
         .env_clear()
         .env("HOME", &harness.home)
@@ -455,7 +447,6 @@ fn automation_preflight_installs_prompt_guards_deps_and_uses_xdg_defaults() -> R
         .env("XDG_DATA_HOME", &xdg_data)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("MAILGATE_BIN", &harness.mailgate)
-        .env("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")
         .stdin(Stdio::null())
         .output()?;
     assert!(
@@ -652,10 +643,7 @@ fn verify_scheduled_delivery(
     );
 
     let db = harness.database.to_string_lossy().into_owned();
-    let delivered = invoke_cli_json(
-        &["runs", "list", "--delivered", "--json", "--db", &db],
-        &BTreeMap::new(),
-    )?;
+    let delivered = invoke_cli_json(&["runs", "list", "--delivered", "--json", "--db", &db])?;
     assert_eq!(
         delivered.pointer("/runs/0/run_id"),
         Some(&json!(run_id)),
@@ -986,10 +974,9 @@ fn assert_crash_recovery_paths(harness: &AutomationHarness) -> Result<()> {
         &[("Linkless first", ""), ("Linkless second", "")],
     )?;
     let db_str = harness.database.to_string_lossy().into_owned();
-    let real_brief = invoke_json(
+    let real_brief = invoke_fixture(
         &["brief", "--db", &db_str],
         &json!({"action": "run_brief", "dry_run": false}),
-        &BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]),
     )?;
     fs::write(
         harness.state.join("run-brief-result.json"),
@@ -1019,10 +1006,9 @@ fn assert_overlapping_active_and_pending_recovery(
         "overlap.xml",
         &[("Overlap story", "https://example.test/overlap")],
     )?;
-    let overlap_brief = invoke_json(
+    let overlap_brief = invoke_fixture(
         &["brief", "--db", db_str],
         &json!({"action": "run_brief", "dry_run": false}),
-        &BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]),
     )?;
     let overlap_run_id = overlap_brief
         .get("run_id")
@@ -1031,7 +1017,6 @@ fn assert_overlapping_active_and_pending_recovery(
     let prepared = invoke_json(
         &["brief", "--db", db_str],
         &json!({"action": "prepare_delivery", "run_id": overlap_run_id, "candidate_indexes": [0]}),
-        &BTreeMap::new(),
     )?;
     let overlap_digest = sha256(overlap_run_id);
     let pending_overlap = harness
@@ -1103,10 +1088,9 @@ fn assert_overlapping_active_and_pending_recovery(
 
 fn assert_resumed_selection_skips_agent(harness: &AutomationHarness, db_str: &str) -> Result<()> {
     harness.set_news_feed("resume2.xml", &[("Story 2", "https://example.test/r2")])?;
-    let resume_brief = invoke_json(
+    let resume_brief = invoke_fixture(
         &["brief", "--db", db_str],
         &json!({"action": "run_brief", "dry_run": false}),
-        &BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]),
     )?;
     fs::write(
         harness.state.join("active-job.json"),

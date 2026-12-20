@@ -12,17 +12,15 @@ fn current_news_reoffers_unselected_stories_without_markers_and_archives_counts(
         .join("news.sqlite")
         .to_string_lossy()
         .into_owned();
-    let environment = BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]);
     write_news_feed(&feed, false)?;
     let feed_url = url::Url::from_file_path(&feed).map_err(|()| anyhow::anyhow!("fixture URL"))?;
-    let configured = invoke_json(
+    let configured = invoke_fixture(
         &["config", "--db", &database],
         &json!({"action":"upsert_source", "source": {
             "key":"news", "label":"News", "kind":"rss", "url":feed_url,
             "section":"technology", "threshold":"high", "enabled":true,
             "outlet_extraction":"title_suffix"
         }}),
-        &environment,
     )?;
     assert_eq!(
         configured.get("rejected"),
@@ -32,10 +30,9 @@ fn current_news_reoffers_unselected_stories_without_markers_and_archives_counts(
     invoke_json(
         &["config", "--db", &database],
         &json!({"action":"set_brief_options", "max_delivery_items":5}),
-        &environment,
     )?;
     let db = rusqlite::Connection::open(&database)?;
-    let first = run_news(&database, &environment)?;
+    let first = run_news(&database)?;
     let first_run: RunResult = decode(first.clone())?;
     assert_eq!(
         first_run.candidates.len(),
@@ -55,7 +52,7 @@ fn current_news_reoffers_unselected_stories_without_markers_and_archives_counts(
     );
     let count: i64 = db.query_row("SELECT COUNT(*) FROM source_state", [], |row| row.get(0))?;
     assert_eq!(count, 0, "new optional feed wrote a marker");
-    assert_news_counts_and_archive(&database, &first, &environment)?;
+    assert_news_counts_and_archive(&database, &first)?;
 
     let selected = first_run.candidates.first().context("selected story")?;
     assert_eq!(
@@ -71,12 +68,10 @@ fn current_news_reoffers_unselected_stories_without_markers_and_archives_counts(
         "## News\n\n- {}\n\nSource coverage - NEW: news.",
         selected.title
     );
-    let prepared =
-        assert_normal_prepared_plan(&database, &first_run.run_id, &message, &environment)?;
+    let prepared = assert_normal_prepared_plan(&database, &first_run.run_id, &message)?;
     let confirmed: DeliveryResult = decode(invoke_json(
         &["brief", "--db", &database],
         &json!({"action":"confirm_delivery", "run_id":first_run.run_id, "delivery_plan_id":prepared.delivery_plan_id}),
-        &environment,
     )?)?;
     assert_eq!(
         confirmed.final_answer,
@@ -84,7 +79,7 @@ fn current_news_reoffers_unselected_stories_without_markers_and_archives_counts(
         "confirmed body differs"
     );
 
-    assert_news_reoffer_and_failure(&database, &db, &feed, &selected.url, &environment)?;
+    assert_news_reoffer_and_failure(&database, &db, &feed, &selected.url)?;
     Ok(())
 }
 
@@ -93,12 +88,11 @@ fn assert_news_reoffer_and_failure(
     db: &rusqlite::Connection,
     feed: &std::path::Path,
     selected_url: &str,
-    environment: &BTreeMap<&str, &str>,
 ) -> Result<()> {
     db.execute_batch("INSERT INTO source_state VALUES ('news','story-6','story-6','Old marker title','file:///nonexistent/news-6','2026-01-01','2026-01-01T00:00:00Z');")?;
     let marker = marker_bytes(db)?;
     write_news_feed(feed, true)?;
-    let repeated: RunResult = decode(run_news(database, environment)?)?;
+    let repeated: RunResult = decode(run_news(database)?)?;
     assert_eq!(
         repeated.candidates.len(),
         7,
@@ -138,7 +132,7 @@ fn assert_news_reoffer_and_failure(
     );
 
     fs::remove_file(feed)?;
-    let failed = run_news(database, environment)?;
+    let failed = run_news(database)?;
     assert_eq!(
         failed.pointer("/fetch_status/0/status"),
         Some(&json!("error")),
@@ -157,10 +151,7 @@ fn assert_news_reoffer_and_failure(
         .get("run_id")
         .and_then(serde_json::Value::as_str)
         .context("failed run ID")?;
-    let archived = invoke_cli_json(
-        &["runs", "show", failed_id, "--json", "--db", database],
-        environment,
-    )?;
+    let archived = invoke_cli_json(&["runs", "show", failed_id, "--json", "--db", database])?;
     assert_eq!(
         archived.pointer("/fetch/0/new_items"),
         Some(&serde_json::Value::Null),
@@ -183,15 +174,13 @@ fn a_bumped_forum_thread_does_not_repeat_after_the_recent_delivery_window() -> R
     let database = temp.path().join("forum.sqlite");
     let database = database.to_str().context("database path")?;
     let feed_url = url::Url::from_file_path(&feed).map_err(|()| anyhow::anyhow!("fixture URL"))?;
-    let environment = BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]);
     let configure = |section: &str| -> Result<()> {
-        let configured = invoke_json(
+        let configured = invoke_fixture(
             &["config", "--db", database],
             &json!({"action":"upsert_source", "source": {
                 "key":"forum", "label":"Forum", "kind":"rss", "url":feed_url,
                 "section":section, "threshold":"medium", "enabled":true
             }}),
-            &environment,
         )?;
         assert_eq!(
             configured.get("rejected"),
@@ -204,14 +193,13 @@ fn a_bumped_forum_thread_does_not_repeat_after_the_recent_delivery_window() -> R
     let original = "https://glp1forum.com/threads/original.400/";
     let bumped = "https://www.glp1forum.com/threads/retitled.400/page-2#post-50";
     write_forum_feed(&feed, &[("Original headline", original)])?;
-    let first: RunResult = decode(run_news(database, &environment)?)?;
+    let first: RunResult = decode(run_news(database)?)?;
     let plan: DeliveryResult = decode(invoke_json(
         &["brief", "--db", database],
         &json!({"action":"prepare_delivery", "run_id":first.run_id, "candidate_indexes":[0]}),
-        &environment,
     )?)?;
     write_forum_feed(&feed, &[("Different headline", bumped)])?;
-    let unconfirmed: RunResult = decode(run_news(database, &environment)?)?;
+    let unconfirmed: RunResult = decode(run_news(database)?)?;
     assert_eq!(
         unconfirmed.candidates.first().map(|item| item.url.as_str()),
         Some(bumped),
@@ -221,7 +209,6 @@ fn a_bumped_forum_thread_does_not_repeat_after_the_recent_delivery_window() -> R
     invoke_json(
         &["brief", "--db", database],
         &json!({"action":"confirm_delivery", "run_id":first.run_id, "delivery_plan_id":plan.delivery_plan_id}),
-        &environment,
     )?;
     let db = rusqlite::Connection::open(database)?;
     db.execute("UPDATE sent_item SET sent_at = '2020-01-01T00:00:00Z'", [])?;
@@ -234,7 +221,7 @@ fn a_bumped_forum_thread_does_not_repeat_after_the_recent_delivery_window() -> R
             ("Different headline", new_thread),
         ],
     )?;
-    let repeated = run_news(database, &environment)?;
+    let repeated = run_news(database)?;
     assert!(
         repeated.get("recent_sent").is_none(),
         "fixture did not leave the recent window"
@@ -273,11 +260,10 @@ fn write_forum_feed(path: &std::path::Path, items: &[(&str, &str)]) -> Result<()
     Ok(())
 }
 
-fn run_news(database: &str, environment: &BTreeMap<&str, &str>) -> Result<serde_json::Value> {
-    invoke_json(
+fn run_news(database: &str) -> Result<serde_json::Value> {
+    invoke_fixture(
         &["brief", "--db", database],
         &json!({"action":"run_brief", "dry_run":false}),
-        environment,
     )
 }
 
@@ -344,11 +330,7 @@ fn marker_bytes(db: &rusqlite::Connection) -> Result<String> {
     ).context("read marker bytes")
 }
 
-fn assert_news_counts_and_archive(
-    database: &str,
-    run: &serde_json::Value,
-    environment: &BTreeMap<&str, &str>,
-) -> Result<()> {
+fn assert_news_counts_and_archive(database: &str, run: &serde_json::Value) -> Result<()> {
     let fetch = run.pointer("/fetch_status/0").context("fetch status")?;
     assert_eq!(
         fetch.get("items"),
@@ -392,10 +374,7 @@ fn assert_news_counts_and_archive(
         .get("run_id")
         .and_then(serde_json::Value::as_str)
         .context("run ID")?;
-    let detail = invoke_cli_json(
-        &["runs", "show", run_id, "--json", "--db", database],
-        environment,
-    )?;
+    let detail = invoke_cli_json(&["runs", "show", run_id, "--json", "--db", database])?;
     assert_eq!(
         detail.pointer("/fetch/0"),
         Some(fetch),

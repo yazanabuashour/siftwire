@@ -61,8 +61,7 @@ capabilities. Test your consumer's nullable counts and current-news labels with
 synthetic data. Compare saved plans, confirmed bodies, and old archive records
 against the backup without collecting from production sources.
 
-For checkout validation, run the [development checks](../CONTRIBUTING.md) and
-[production-agent scenarios](evals/agent-production.md). The
+For checkout validation, run the [development checks](../CONTRIBUTING.md). The
 [current-news decision](architecture/current-news.md) defines the behavior and
 its limits.
 

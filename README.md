@@ -86,5 +86,5 @@ result fields, and retry rules.
 - [Verify release assets](docs/release-verification.md)
 - [Report a vulnerability privately](SECURITY.md)
 
-The [documentation index](docs/README.md) links to migration, architecture, and
-evaluation guidance.
+The [documentation index](docs/README.md) links to migration guides and
+architecture decisions.

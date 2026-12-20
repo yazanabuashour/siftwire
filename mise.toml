@@ -1,5 +1,2 @@
 [settings]
 idiomatic_version_file_enable_tools = ["rust"]
-
-[tools]
-bun = "1.4.5"

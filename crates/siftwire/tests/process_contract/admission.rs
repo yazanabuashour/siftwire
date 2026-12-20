@@ -10,9 +10,8 @@ fn polluted_sports_feed_excludes_promotions_but_preserves_reports_and_scores() -
         .join("admission.sqlite")
         .to_string_lossy()
         .into_owned();
-    let environment = BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]);
     let feed = polluted_feed(&temp)?;
-    let configured = invoke_json(
+    let configured = invoke_fixture(
         &["config", "--db", &database],
         &json!({"action":"replace_sources","sources":[
             {"key":"team_news","label":"Team news","kind":"rss","url":feed,
@@ -21,7 +20,6 @@ fn polluted_sports_feed_excludes_promotions_but_preserves_reports_and_scores() -
              "url":write_sports_schedule(&temp)?,"section":"sports","threshold":"medium",
              "schedule_format":"espn","enabled":true}
         ]}),
-        &environment,
     )?;
     assert_eq!(
         configured.get("rejected"),
@@ -31,12 +29,10 @@ fn polluted_sports_feed_excludes_promotions_but_preserves_reports_and_scores() -
     invoke_json(
         &["config", "--db", &database],
         &json!({"action":"set_brief_options","sports_timezone":"America/Chicago"}),
-        &environment,
     )?;
-    let run = invoke_json(
+    let run = invoke_fixture(
         &["brief", "--db", &database],
         &json!({"action":"run_brief","dry_run":false}),
-        &environment,
     )?;
     let candidates = run
         .get("candidates")
@@ -101,15 +97,11 @@ fn polluted_sports_feed_excludes_promotions_but_preserves_reports_and_scores() -
         Some(&json!(7)),
         "sports consumed editorial capacity"
     );
-    assert_polluted_delivery(&database, &run, &environment)?;
+    assert_polluted_delivery(&database, &run)?;
     Ok(())
 }
 
-fn assert_polluted_delivery(
-    database: &str,
-    run: &serde_json::Value,
-    environment: &BTreeMap<&str, &str>,
-) -> Result<()> {
+fn assert_polluted_delivery(database: &str, run: &serde_json::Value) -> Result<()> {
     let candidates = run
         .get("candidates")
         .and_then(serde_json::Value::as_array)
@@ -121,7 +113,6 @@ fn assert_polluted_delivery(
     let refused = invoke_json(
         &["brief", "--db", database],
         &json!({"action":"prepare_delivery","run_id":run["run_id"],"candidate_indexes":[6]}),
-        environment,
     )?;
     assert_eq!(
         refused.get("rejected"),
@@ -131,7 +122,6 @@ fn assert_polluted_delivery(
     let prepared: DeliveryResult = decode(invoke_json(
         &["brief", "--db", database],
         &json!({"action":"prepare_delivery","run_id":run["run_id"],"candidate_indexes":[major]}),
-        environment,
     )?)?;
     assert!(!prepared.rejected, "clean selection rejected");
     assert!(
@@ -154,17 +144,14 @@ fn assert_polluted_delivery(
         !prepared.html.contains("OPAQUE-SPAM") && !prepared.html.contains("data:video"),
         "spam reached the email preview"
     );
-    let archive = invoke_cli_json(
-        &[
-            "runs",
-            "show",
-            run["run_id"].as_str().context("run ID")?,
-            "--db",
-            database,
-            "--json",
-        ],
-        environment,
-    )?;
+    let archive = invoke_cli_json(&[
+        "runs",
+        "show",
+        run["run_id"].as_str().context("run ID")?,
+        "--db",
+        database,
+        "--json",
+    ])?;
     let rows = archive
         .get("dropped")
         .and_then(serde_json::Value::as_array)

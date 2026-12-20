@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -90,11 +89,13 @@ impl HttpClient {
         validator: Option<HttpConditionalHeaders<'_>>,
     ) -> Result<ConditionalResponse> {
         let parsed = Url::parse(endpoint).ok();
+        #[cfg(test)]
         if let Some(parsed) = &parsed
             && parsed.scheme() == "file"
+            && let Ok(path) = parsed.to_file_path()
         {
             return Ok(ConditionalResponse::Modified {
-                body: read_eval_file(parsed)?,
+                body: std::fs::read(path).context("read test fixture")?,
                 etag: None,
                 last_modified: None,
             });
@@ -388,16 +389,6 @@ const fn is_public_ipv6(address: Ipv6Addr) -> bool {
         && first != 0x2002
         && first != 0x3ffe
         && !(first == 0x3fff && second <= 0x0fff)
-}
-
-fn read_eval_file(url: &Url) -> Result<Vec<u8>> {
-    if std::env::var("SIFTWIRE_EVAL_ALLOW_FILE_URLS").as_deref() != Ok("1") {
-        bail!("file URLs are only available for isolated eval fixtures");
-    }
-    let path = url
-        .to_file_path()
-        .map_err(|()| anyhow!("file URL must include a path"))?;
-    fs::read(path).context("read eval feed fixture")
 }
 
 #[cfg(test)]

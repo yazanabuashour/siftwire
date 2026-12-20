@@ -10,6 +10,12 @@ repository = "https://github.com/yazanabuashour/siftwire"
 publish = false
 autolib = false
 
+# Process tests need a real subprocess built with cfg(test) for local feed fixtures.
+[[test]]
+name = "fixture_runner"
+harness = false
+test = false
+
 [dependencies]
 anyhow = "1"
 aws-lc-rs = { version = "1", default-features = false, features = [

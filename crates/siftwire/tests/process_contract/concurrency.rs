@@ -10,10 +10,9 @@ struct CollectionChild(Option<Child>);
 
 impl CollectionChild {
     fn spawn(database: &str) -> Result<Self> {
-        let mut child = Command::new(BINARY)
+        let mut child = Command::new(fixture_runner()?)
             .args(["brief", "--db", database])
             .env_remove("SIFTWIRE_DATABASE_PATH")
-            .env("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -83,10 +82,9 @@ impl Drop for CollectionChild {
 
 fn configure(database: &str, feed: &Path) -> Result<()> {
     let url = url::Url::from_file_path(feed).map_err(|()| anyhow::anyhow!("fixture URL"))?;
-    invoke_json(
+    invoke_fixture(
         &["config", "--db", database],
         &json!({"action":"upsert_source","source":{"key":"feed","label":"Fixture","kind":"rss","url":url,"section":"technology","threshold":"always","enabled":true}}),
-        &BTreeMap::from([("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1")]),
     )?;
     Ok(())
 }

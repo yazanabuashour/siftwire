@@ -54,6 +54,12 @@ links. GitHub releases remain Required. Sports retain fixture and result windows
 Switching a source to Required reuses its preserved marker. It does not reconstruct
 observations made while optional.
 
+Feed links must distinguish a literal `^` from `%5E` in a path. With `url`
+2.5.9, `feed-rs` resolves both to the escaped form and a saved marker can hide
+a new story. Keep `feed-rs`, feed identity, and delivery links on `url` 2.5.8.
+The separate Git source lets Cargo use 2.5.9 for general URL handling. The
+workspace patches share its supporting crates with the registry build.
+
 Preparation remains network-free and renders the immutable collected selection.
 Confirmation still records exact accepted bodies and supports idempotent retry.
 Saved plans, messages, HTML, and evidence remain immutable within the current

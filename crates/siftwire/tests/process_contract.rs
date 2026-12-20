@@ -23,6 +23,7 @@ mod errors;
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::{Command, Output, Stdio};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -30,6 +31,53 @@ use serde_json::json;
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_siftwire");
+
+// Cargo exposes paths for normal binaries only. Ask it for the test executable once.
+fn fixture_runner() -> Result<&'static str> {
+    static RUNNER: LazyLock<Result<String>> = LazyLock::new(|| {
+        let profile = std::path::Path::new(BINARY)
+            .parent()
+            .context("Cargo profile directory")?;
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "test",
+                "--locked",
+                "--no-run",
+                "--test",
+                "fixture_runner",
+                "--message-format=json-render-diagnostics",
+                "--target-dir",
+            ])
+            .arg(profile.parent().context("Cargo target directory")?);
+        if !profile.ends_with("debug") {
+            cargo
+                .arg("--profile")
+                .arg(profile.file_name().context("Cargo profile name")?);
+        }
+        let output = cargo.output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "build fixture runner: {}",
+            text(&output.stderr)
+        );
+        for line in std::str::from_utf8(&output.stdout)?.lines() {
+            let artifact: serde_json::Value = serde_json::from_str(line)?;
+            if artifact.pointer("/target/name") == Some(&json!("fixture_runner"))
+                && let Some(executable) = artifact
+                    .get("executable")
+                    .and_then(serde_json::Value::as_str)
+            {
+                return Ok(executable.to_owned());
+            }
+        }
+        anyhow::bail!("Cargo did not report the fixture runner executable")
+    });
+    RUNNER
+        .as_deref()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))
+}
 
 #[derive(Deserialize)]
 struct ConfigStatus {
@@ -95,7 +143,7 @@ struct DeliveryResult {
 
 #[test]
 fn process_framing_and_exits() -> Result<()> {
-    let unknown = invoke(&["unknown"], None, &BTreeMap::new())?;
+    let unknown = invoke(&["unknown"], None)?;
     assert_eq!(
         unknown.status.code(),
         Some(2),
@@ -113,7 +161,6 @@ fn process_framing_and_exits() -> Result<()> {
     let result = invoke_json(
         &["config", &equals_database],
         &json!({"action":"inspect_config"}),
-        &BTreeMap::new(),
     )?;
     assert_eq!(
         result.pointer("/paths/database_path"),
@@ -129,11 +176,7 @@ fn process_framing_and_exits() -> Result<()> {
         "{\"action\":\"inspect_config\",\"unknown\":true}",
         "{\"action\":\"inspect_config\"}\n{\"action\":\"inspect_config\"}",
     ] {
-        let output = invoke(
-            &["config", "--db", &rejected_database_text],
-            Some(input),
-            &BTreeMap::new(),
-        )?;
+        let output = invoke(&["config", "--db", &rejected_database_text], Some(input))?;
         assert_eq!(output.status.code(), Some(1), "input {input:?}: {output:?}");
         assert!(output.stdout.is_empty(), "input {input:?}: {output:?}");
         assert!(
@@ -166,8 +209,6 @@ fn config_and_delivery_through_process_contract() -> Result<()> {
         .map_err(|()| anyhow::anyhow!("fixture path is not an absolute file URL"))?;
     let database = temp.path().join("contract.sqlite");
     let database_text = database.to_string_lossy().into_owned();
-    let mut environment = BTreeMap::new();
-    environment.insert("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1");
     let upsert = json!({
         "action": "upsert_source",
         "source": {
@@ -176,11 +217,13 @@ fn config_and_delivery_through_process_contract() -> Result<()> {
             "enabled": true
         }
     });
-    let configured: ConfigStatus = decode(invoke_json(
-        &["config", "--db", &database_text],
-        &upsert,
-        &environment,
-    )?)?;
+    let config = ["config", "--db", &database_text];
+    let refused: ConfigStatus = decode(invoke_json(&config, &upsert)?)?;
+    assert!(
+        refused.rejected,
+        "the production runner accepted a local feed"
+    );
+    let configured: ConfigStatus = decode(invoke_fixture(&config, &upsert)?)?;
     assert!(!configured.rejected, "source configuration was rejected");
     assert_eq!(configured.runner_protocol, "siftwire-runner/v6");
     for capability in [
@@ -198,10 +241,9 @@ fn config_and_delivery_through_process_contract() -> Result<()> {
         );
     }
 
-    let run: RunResult = decode(invoke_json(
+    let run: RunResult = decode(invoke_fixture(
         &["brief", "--db", &database_text],
         &json!({"action": "run_brief", "dry_run": false}),
-        &environment,
     )?)?;
     assert!(!run.rejected, "run was rejected");
     assert_eq!(run.runner_protocol, "siftwire-runner/v6");
@@ -226,8 +268,7 @@ fn config_and_delivery_through_process_contract() -> Result<()> {
         .first()
         .context("run did not return a candidate")?;
     let message = format!("## News\n\n- [{}](<{}>)", item.title, item.url);
-    let prepared =
-        assert_normal_prepared_plan(&database_text, &run.run_id, &message, &environment)?;
+    let prepared = assert_normal_prepared_plan(&database_text, &run.run_id, &message)?;
     assert!(
         prepared
             .html
@@ -239,38 +280,26 @@ fn config_and_delivery_through_process_contract() -> Result<()> {
         "run_id": run.run_id.clone(),
         "delivery_plan_id": prepared.delivery_plan_id
     });
-    let delivery: DeliveryResult = decode(invoke_json(
-        &["brief", "--db", &database_text],
-        &request,
-        &environment,
-    )?)?;
+    let delivery: DeliveryResult =
+        decode(invoke_json(&["brief", "--db", &database_text], &request)?)?;
     assert!(!delivery.rejected, "delivery was rejected");
     assert_eq!(
         delivery.final_answer,
         format!("Current brief\n\n{message}"),
         "final answer differs"
     );
-    let retry: DeliveryResult = decode(invoke_json(
-        &["brief", "--db", &database_text],
-        &request,
-        &environment,
-    )?)?;
+    let retry: DeliveryResult = decode(invoke_json(&["brief", "--db", &database_text], &request)?)?;
     assert!(!retry.rejected, "identical retry was rejected");
 
-    assert_delivery_conflict_and_followup_runs(&database_text, &run.run_id, &environment)?;
+    assert_delivery_conflict_and_followup_runs(&database_text, &run.run_id)?;
     assert_runs_report_selection_evidence(&database_text, &run.run_id, &message, &prepared.html)?;
     Ok(())
 }
 
-fn assert_delivery_conflict_and_followup_runs(
-    database: &str,
-    run_id: &str,
-    environment: &BTreeMap<&str, &str>,
-) -> Result<()> {
+fn assert_delivery_conflict_and_followup_runs(database: &str, run_id: &str) -> Result<()> {
     let prepare_after_delivery: DeliveryResult = decode(invoke_json(
         &["brief", "--db", database],
         &json!({"action": "prepare_delivery", "run_id": run_id, "candidate_indexes": [0]}),
-        environment,
     )?)?;
     assert!(
         prepare_after_delivery.rejected
@@ -279,10 +308,9 @@ fn assert_delivery_conflict_and_followup_runs(
                 .contains("already delivered"),
         "delivered run accepted another preparation"
     );
-    let repeat: RunResult = decode(invoke_json(
+    let repeat: RunResult = decode(invoke_fixture(
         &["brief", "--db", database],
         &json!({"action": "run_brief", "dry_run": false}),
-        environment,
     )?)?;
     assert!(repeat.candidates.is_empty(), "repeat candidate returned");
     assert_eq!(
@@ -293,7 +321,6 @@ fn assert_delivery_conflict_and_followup_runs(
     let empty: DeliveryResult = decode(invoke_json(
         &["brief", "--db", database],
         &json!({"action": "prepare_delivery", "run_id": repeat.run_id, "candidate_indexes": []}),
-        environment,
     )?)?;
     assert!(!empty.rejected, "empty preparation was rejected");
     assert_eq!(
@@ -307,13 +334,11 @@ fn assert_delivery_conflict_and_followup_runs(
     let confirmed: DeliveryResult = decode(invoke_json(
         &["brief", "--db", database],
         &json!({"action": "confirm_delivery", "run_id": repeat.run_id, "delivery_plan_id": empty.delivery_plan_id}),
-        environment,
     )?)?;
     assert!(!confirmed.rejected, "empty delivery was rejected");
-    let dry: RunResult = decode(invoke_json(
+    let dry: RunResult = decode(invoke_fixture(
         &["brief", "--db", database],
         &json!({"action": "run_brief", "dry_run": true}),
-        environment,
     )?)?;
     assert!(!dry.rejected, "dry run was rejected");
     Ok(())
@@ -323,12 +348,8 @@ fn assert_normal_prepared_plan(
     database: &str,
     run_id: &str,
     message: &str,
-    environment: &BTreeMap<&str, &str>,
 ) -> Result<DeliveryResult> {
-    let unprepared = invoke_cli_json(
-        &["runs", "show", run_id, "--json", "--db", database],
-        environment,
-    )?;
+    let unprepared = invoke_cli_json(&["runs", "show", run_id, "--json", "--db", database])?;
     assert_eq!(
         unprepared.get("delivery_html"),
         Some(&serde_json::Value::Null),
@@ -337,15 +358,11 @@ fn assert_normal_prepared_plan(
     let prepared: DeliveryResult = decode(invoke_json(
         &["brief", "--db", database],
         &json!({"action": "prepare_delivery", "run_id": run_id, "candidate_indexes": [0]}),
-        environment,
     )?)?;
     assert!(!prepared.rejected, "normal delivery plan was rejected");
     assert_eq!(prepared.message, message, "prepared normal message differs");
     assert!(!prepared.html.is_empty(), "fixture must prepare rich HTML");
-    let unconfirmed = invoke_cli_json(
-        &["runs", "show", run_id, "--json", "--db", database],
-        environment,
-    )?;
+    let unconfirmed = invoke_cli_json(&["runs", "show", run_id, "--json", "--db", database])?;
     assert_eq!(
         unconfirmed.get("delivery_html"),
         Some(&serde_json::Value::Null),
@@ -374,7 +391,6 @@ fn assert_normal_prepared_plan(
     let replay: DeliveryResult = decode(invoke_json(
         &["brief", "--db", database],
         &json!({"action": "prepare_delivery", "run_id": run_id, "candidate_indexes": [0]}),
-        environment,
     )?)?;
     assert!(
         !replay.rejected,
@@ -399,7 +415,6 @@ fn assert_normal_prepared_plan(
     let changed: DeliveryResult = decode(invoke_json(
         &["brief", "--db", database],
         &json!({"action": "prepare_delivery", "run_id": run_id, "candidate_indexes": []}),
-        environment,
     )?)?;
     assert!(
         changed.rejected,
@@ -431,13 +446,9 @@ fn assert_runs_report_selection_evidence(
     let configured: ConfigStatus = decode(invoke_json(
         &["config", "--db", database_text],
         &json!({"action": "set_brief_options", "sports_timezone": "Pacific/Auckland"}),
-        &BTreeMap::new(),
     )?)?;
     assert!(!configured.rejected, "updated timezone was rejected");
-    let listing = invoke_cli_json(
-        &["runs", "list", "--json", "--db", database_text],
-        &BTreeMap::new(),
-    )?;
+    let listing = invoke_cli_json(&["runs", "list", "--json", "--db", database_text])?;
     let runs = listing
         .get("runs")
         .and_then(|runs| runs.as_array())
@@ -448,10 +459,7 @@ fn assert_runs_report_selection_evidence(
         "runs list must not expose delivery HTML"
     );
 
-    let detail = invoke_cli_json(
-        &["runs", "show", run_id, "--json", "--db", database_text],
-        &BTreeMap::new(),
-    )?;
+    let detail = invoke_cli_json(&["runs", "show", run_id, "--json", "--db", database_text])?;
     assert_eq!(
         detail.get("delivery_html").and_then(|value| value.as_str()),
         Some(html),
@@ -488,7 +496,6 @@ fn assert_runs_report_selection_evidence(
     let missing = invoke(
         &["runs", "show", "missing-run", "--db", database_text],
         None,
-        &BTreeMap::new(),
     )?;
     assert_eq!(missing.status.code(), Some(1), "unknown run: {missing:?}");
     Ok(())
@@ -551,8 +558,6 @@ fn sports_updates_use_their_own_recurring_section() -> Result<()> {
         .join("sports.sqlite")
         .to_string_lossy()
         .into_owned();
-    let mut environment = BTreeMap::new();
-    environment.insert("SIFTWIRE_EVAL_ALLOW_FILE_URLS", "1");
 
     let configured: ConfigStatus = decode(invoke_json(
         &["config", "--db", &database_text],
@@ -564,7 +569,6 @@ fn sports_updates_use_their_own_recurring_section() -> Result<()> {
             "sports_timezone": "UTC",
             "reader_priorities": "  Favor team news.\n"
         }),
-        &environment,
     )?)?;
     assert!(!configured.rejected, "sports options were rejected");
     assert_eq!(
@@ -576,7 +580,7 @@ fn sports_updates_use_their_own_recurring_section() -> Result<()> {
         "sports timezone was not stored"
     );
 
-    let source: ConfigStatus = decode(invoke_json(
+    let source: ConfigStatus = decode(invoke_fixture(
         &["config", "--db", &database_text],
         &json!({
             "action": "upsert_source",
@@ -586,14 +590,12 @@ fn sports_updates_use_their_own_recurring_section() -> Result<()> {
                 "schedule_format": "espn", "enabled": true
             }
         }),
-        &environment,
     )?)?;
     assert!(!source.rejected, "sports source was rejected");
 
-    let run: RunResult = decode(invoke_json(
+    let run: RunResult = decode(invoke_fixture(
         &["brief", "--db", &database_text],
         &json!({"action": "run_brief", "dry_run": false}),
-        &environment,
     )?)?;
     assert!(run.must_include.is_empty(), "sports entered must_include");
     assert!(
@@ -608,19 +610,14 @@ fn sports_updates_use_their_own_recurring_section() -> Result<()> {
     assert_eq!(run.sports_updates.len(), 2, "sports updates are incomplete");
     assert!(run.sports_section.contains("### Upcoming fixtures"));
     assert!(run.sports_section.contains("### Recent results"));
-    assert_sports_prepared_plan(&database_text, &run, &environment)?;
+    assert_sports_prepared_plan(&database_text, &run)?;
     Ok(())
 }
 
-fn assert_sports_prepared_plan(
-    database: &str,
-    run: &RunResult,
-    environment: &BTreeMap<&str, &str>,
-) -> Result<()> {
+fn assert_sports_prepared_plan(database: &str, run: &RunResult) -> Result<()> {
     let prepared: DeliveryResult = decode(invoke_json(
         &["brief", "--db", database],
         &json!({"action": "prepare_delivery", "run_id": run.run_id, "candidate_indexes": []}),
-        environment,
     )?)?;
     assert!(!prepared.rejected, "sports delivery plan was rejected");
     assert_eq!(
@@ -651,7 +648,6 @@ fn assert_sports_prepared_plan(
             "run_id": run.run_id,
             "delivery_plan_id": prepared.delivery_plan_id
         }),
-        environment,
     )?)?;
     assert!(!delivery.rejected, "sports delivery was rejected");
     assert_eq!(
@@ -665,16 +661,12 @@ fn assert_sports_prepared_plan(
 #[test]
 fn default_database_rejects_empty_home_and_blank_overrides() -> Result<()> {
     for database in [None, Some(" ")] {
-        let mut environment = BTreeMap::new();
-        environment.insert("HOME", "");
+        let mut command = runner_command(BINARY);
+        command.env("HOME", "");
         if let Some(database) = database {
-            environment.insert("SIFTWIRE_DATABASE_PATH", database);
+            command.env("SIFTWIRE_DATABASE_PATH", database);
         }
-        let output = invoke(
-            &["config"],
-            Some(r#"{"action":"inspect_config"}"#),
-            &environment,
-        )?;
+        let output = invoke_command(command, &["config"], Some(r#"{"action":"inspect_config"}"#))?;
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -688,39 +680,50 @@ fn default_database_rejects_empty_home_and_blank_overrides() -> Result<()> {
     Ok(())
 }
 
-fn invoke_json(
+fn invoke_json(arguments: &[&str], request: &serde_json::Value) -> Result<serde_json::Value> {
+    run_json(BINARY, arguments, Some(request))
+}
+
+fn invoke_fixture(arguments: &[&str], request: &serde_json::Value) -> Result<serde_json::Value> {
+    run_json(fixture_runner()?, arguments, Some(request))
+}
+
+fn invoke_cli_json(arguments: &[&str]) -> Result<serde_json::Value> {
+    run_json(BINARY, arguments, None)
+}
+
+fn run_json(
+    binary: &str,
     arguments: &[&str],
-    request: &serde_json::Value,
-    environment: &BTreeMap<&str, &str>,
+    request: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value> {
-    let input = serde_json::to_string(request)?;
-    let output = invoke(arguments, Some(&input), environment)?;
+    let input = request.map(serde_json::to_string).transpose()?;
+    let output = invoke_command(runner_command(binary), arguments, input.as_deref())?;
     if !output.status.success() {
         anyhow::bail!("siftwire {arguments:?}: {}", text(&output.stderr));
     }
     serde_json::from_slice(&output.stdout).context("decode siftwire output")
 }
 
-fn invoke(
-    arguments: &[&str],
-    input: Option<&str>,
-    environment: &BTreeMap<&str, &str>,
-) -> Result<Output> {
-    let mut command = Command::new(BINARY);
+fn invoke(arguments: &[&str], input: Option<&str>) -> Result<Output> {
+    invoke_command(runner_command(BINARY), arguments, input)
+}
+
+fn runner_command(binary: &str) -> Command {
+    let mut command = Command::new(binary);
     command
-        .args(arguments)
         .env_remove("SIFTWIRE_BIN")
         .env_remove("SIFTWIRE_DATABASE_PATH")
-        .env_remove("SIFTWIRE_EVAL_ALLOW_FILE_URLS")
         .env_remove("SIFTWIRE_RENDER_PROMPT")
         .env_remove("XDG_DATA_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, value) in environment {
-        command.env(key, value);
-    }
-    let mut child = command.spawn().context("start siftwire")?;
+    command
+}
+
+fn invoke_command(mut command: Command, arguments: &[&str], input: Option<&str>) -> Result<Output> {
+    let mut child = command.args(arguments).spawn().context("start siftwire")?;
     if let Some(input) = input {
         use std::io::Write as _;
         child
@@ -730,17 +733,6 @@ fn invoke(
             .write_all(input.as_bytes())?;
     }
     child.wait_with_output().context("wait for siftwire")
-}
-
-fn invoke_cli_json(
-    arguments: &[&str],
-    environment: &BTreeMap<&str, &str>,
-) -> Result<serde_json::Value> {
-    let output = invoke(arguments, None, environment)?;
-    if !output.status.success() {
-        anyhow::bail!("siftwire {arguments:?}: {}", text(&output.stderr));
-    }
-    serde_json::from_slice(&output.stdout).context("decode siftwire output")
 }
 
 fn decode<T: for<'de> Deserialize<'de>>(value: serde_json::Value) -> Result<T> {
@@ -759,16 +751,10 @@ fn retired_delivery_writes_and_commands_are_rejected() -> Result<()> {
         .join("rejected.sqlite")
         .to_string_lossy()
         .into_owned();
-    let environment = BTreeMap::new();
-    invoke_json(
-        &["config", "--db", &database],
-        &json!({"action":"init"}),
-        &environment,
-    )?;
+    invoke_json(&["config", "--db", &database], &json!({"action":"init"}))?;
     let retired = invoke_json(
         &["brief", "--db", &database],
         &json!({"action":"record_delivery","run_id":"old"}),
-        &environment,
     )?;
     assert_eq!(
         retired.get("rejected"),
@@ -783,7 +769,6 @@ fn retired_delivery_writes_and_commands_are_rejected() -> Result<()> {
     let body = invoke(
         &["brief", "--db", &database],
         Some(r#"{"action":"record_delivery","run_id":"old","message":"changed"}"#),
-        &environment,
     )?;
     assert_eq!(
         body.status.code(),
@@ -791,7 +776,7 @@ fn retired_delivery_writes_and_commands_are_rejected() -> Result<()> {
         "removed message field must fail decoding"
     );
     assert!(body.stdout.is_empty(), "decode failure emitted a result");
-    let removed = invoke(&["source", "list", "--db", &database], None, &environment)?;
+    let removed = invoke(&["source", "list", "--db", &database], None)?;
     assert_eq!(
         removed.status.code(),
         Some(2),

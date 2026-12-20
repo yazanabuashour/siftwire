@@ -26,11 +26,6 @@ external SQLite database, never in this repository.
   machine, and `docs/automation.md` covers its operation.
 - `crates/siftwire/tests/` and colocated unit tests cover the process and implementation
   behavior. `scripts/ci.sh` is the main gate.
-- `crates/siftwire/src/bin/siftwire-agent-eval/` owns the vendor-neutral evaluator;
-  `tools/agent-eval/` owns its executable adapters and shared contract decoding.
-  `docs/evals/agent-adapter.md` defines that boundary; `docs/agent-eval-results/`
-  holds evaluation receipts. Pi is one development-only adapter implementation;
-  release, security, and architecture guidance lives under `docs/`.
 
 ## Working contracts
 

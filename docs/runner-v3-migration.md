@@ -90,8 +90,7 @@ plan for it or collect a replacement run automatically.
 
 ## Verify the change
 
-For checkout validation, run `mise exec -- ./scripts/ci.sh` and the
-[production-agent scenarios](evals/agent-production.md). Test each actual
+For checkout validation, run `mise exec -- ./scripts/ci.sh`. Test each actual
 consumer against its target protocol, including transport ordering and recovery,
 before deployment.
 

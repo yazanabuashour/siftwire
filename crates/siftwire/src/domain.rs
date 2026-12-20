@@ -4,7 +4,6 @@ mod outlets;
 mod reporting;
 pub use outlets::{OutletPolicyIndex, outlet_conflicts};
 pub use reporting::Reporting;
-use std::env;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -26,7 +25,6 @@ pub const OUTLET_EXTRACTION_TITLE_SUFFIX: &str = "title_suffix";
 pub const OUTLET_POLICY_ALLOW: &str = "allow";
 pub const OUTLET_POLICY_BLOCK: &str = "block";
 pub const OUTLET_POLICY_WATCH: &str = "watch";
-pub const EVAL_ALLOW_FILE_URLS_ENV: &str = "SIFTWIRE_EVAL_ALLOW_FILE_URLS";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -396,11 +394,8 @@ fn validate_fetch_url(value: &str) -> Result<()> {
         bail!("is required");
     }
     let parsed = Url::parse(value)?;
-    if parsed.scheme() == "file" && env::var(EVAL_ALLOW_FILE_URLS_ENV).is_ok_and(|flag| flag == "1")
-    {
-        if parsed.path().is_empty() {
-            bail!("file URL must include a path");
-        }
+    #[cfg(test)]
+    if parsed.scheme() == "file" && parsed.to_file_path().is_ok() {
         return Ok(());
     }
     if !matches!(parsed.scheme(), "http" | "https") {

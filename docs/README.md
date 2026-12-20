@@ -27,11 +27,6 @@ These guides describe older releases:
 
 - [Runner contract](runner-contract.md): JSON framing, actions, result fields,
   storage selection, and retry rules
-- [Agent adapter contract](evals/agent-adapter.md): evaluator requests, responses,
-  and evidence
-- [Agent production evaluation](evals/agent-production.md): scenarios, isolation,
-  model selection, and release criteria
-- [Evaluation reports](agent-eval-results/README.md): committed reduced evidence
 
 ## Understand design decisions
 

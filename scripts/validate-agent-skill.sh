@@ -187,7 +187,6 @@ done
 for forbidden in \
   '"action":"record_delivery"' \
   SIFTWIRE_DATA_DIR \
-  SIFTWIRE_EVAL_ALLOW_FILE_URLS \
   'go run ./cmd/siftwire' \
   brief-fetch.ts \
   BRIEF_PAYWALL_POLICY \

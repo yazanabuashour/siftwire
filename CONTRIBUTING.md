@@ -2,25 +2,9 @@
 
 ## Set up a checkout
 
-Install the tools pinned in `mise.toml` and `rust-toolchain.toml`, then install
-evaluator dependencies. Install ShellCheck separately; `mise` does
-not manage it, but the repository gate requires it:
-
-```bash
-mise install
-mise exec -- bun install --frozen-lockfile
-```
-
-Run commands below from the repository root. The
+Install ShellCheck separately and run `mise install` for the Rust toolchain
+pinned in `rust-toolchain.toml`. Run commands from the repository root. The
 [repository map](AGENTS.md#code-and-architecture) identifies module owners.
-Evaluator TypeScript uses `@yazanabuashour/tsconfig` and
-`@yazanabuashour/oxlint-config`, pinned by full commit archive URL in
-`package.json`. To update either policy, change its pinned commit URL, match the
-exact Oxlint peer versions from `typescript-lint-policy`, and refresh `bun.lock`.
-
-Oxlint and TypeScript discover the same root `tsconfig.json`. It keeps
-`skipLibCheck` because Pi and gaxios declarations conflict with the selected
-Node.js and Bun types.
 
 ## Exercise the runner without personal state
 
@@ -47,10 +31,8 @@ mise exec -- ./scripts/ci.sh
 ```
 
 The gate checks Rust toolchain selection, formatting, lint, workspace tests,
-TypeScript types, adapter tests, shell scripts, the agent skill, and release
-installation. Focused checks during development include
-`mise exec -- cargo test --locked -p siftwire` and
-`mise exec -- bun test tools/agent-eval`.
+shell scripts, the agent skill, and release installation. To run only the Rust
+tests, use `mise exec -- cargo test --locked -p siftwire`.
 
 ## Prepare a contribution
 

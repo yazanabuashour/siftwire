@@ -21,7 +21,7 @@ anyhow = "1"
 aws-lc-rs = { version = "1", default-features = false, features = [
   "aws-lc-sys",
 ] }
-email-ui = { git = "https://github.com/yazanabuashour/email-ui.git", rev = "f91c2d40b43807aa7cff78c0b5bc367683211935" }
+email-ui = { git = "https://github.com/yazanabuashour/email-ui.git", rev = "768db384f0cce317053f53d613b1c9aa21c78f23", default-features = false }
 # Hold 3.0.0 until feed-rs 3.1.1 fixes empty Atom text and RSS1 link regressions.
 feed-rs = "=3.0.0"
 # Keep feed-rs on the parser that produced existing feed links and markers.

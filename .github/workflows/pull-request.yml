@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: yazanabuashour/rust-lint-policy
-          ref: 71cb1dd6993833ca4ebb5c05661e19f5440aa2f3
+          ref: 6578e78c4ded9830c60148a90b70fd2d69ce7bd4
           path: .rust-lint-policy
           persist-credentials: false
       - run: python3 .rust-lint-policy/scripts/vendor.py . --workspace --check

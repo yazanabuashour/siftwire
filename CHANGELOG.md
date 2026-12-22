@@ -2,6 +2,12 @@
 
 Public release notes are mirrored in `docs/release-notes/`.
 
+## v0.17.0
+
+- Run scheduled automation natively without Bash, fetch sources concurrently with conditional requests, and cap candidates per source.
+- Upgrade the database to schema 3 and trim candidate details for delivered runs outside the latest 30 runs. Back up the database first.
+- Remove Notes publication. [Release notes](https://github.com/yazanabuashour/siftwire/releases/tag/v0.17.0) describe the upgrade.
+
 ## v0.16.7
 
 - Run selection through the host's `agent-run` command instead of `pi`, and move the default state root to `~/.local/state/automations/siftwire`. [Release notes](https://github.com/yazanabuashour/siftwire/releases/tag/v0.16.7) describe the upgrade.

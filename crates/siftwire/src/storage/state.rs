@@ -136,31 +136,24 @@ impl Store {
             .optional()
             .with_context(|| format!("read HTTP cache payload for {source_key}"))
     }
+}
 
-    /// Persists source states, fetch logs, and HTTP cache updates in one transaction.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when any validation or `SQLite` write fails.
-    pub fn record_collection_batch(
-        &self,
-        states: &[SourceState],
-        logs: &[FetchLog],
-        cache_updates: &[HttpCacheUpdate],
-    ) -> Result<()> {
-        let now = self.timestamp();
-        let now_text = format_timestamp(now);
-        let transaction = self
-            .connection
-            .unchecked_transaction()
-            .context("begin collection batch write")?;
-        persist_source_states(&transaction, states, now)?;
-        super::runs_health::insert_fetch_logs_tx(&transaction, logs, now)?;
-        persist_http_cache_updates(&transaction, cache_updates, &now_text)?;
-        transaction
-            .commit()
-            .context("commit collection batch write")
-    }
+/// What one collection learned about its sources.
+#[derive(Clone, Debug, Default)]
+pub struct CollectionBatch {
+    pub states: Vec<SourceState>,
+    pub fetch_logs: Vec<FetchLog>,
+    pub cache_updates: Vec<HttpCacheUpdate>,
+}
+
+pub(super) fn persist_collection_tx(
+    transaction: &Transaction<'_>,
+    batch: &CollectionBatch,
+    now: Timestamp,
+) -> Result<()> {
+    persist_source_states(transaction, &batch.states, now)?;
+    super::runs_health::insert_fetch_logs_tx(transaction, &batch.fetch_logs, now)?;
+    persist_http_cache_updates(transaction, &batch.cache_updates, &format_timestamp(now))
 }
 
 fn persist_source_states(

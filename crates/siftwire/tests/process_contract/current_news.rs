@@ -60,13 +60,12 @@ fn current_news_reoffers_unselected_stories_without_markers_and_archives_counts(
         "fixture selection differs"
     );
     assert_eq!(
-        selected.url, "file:///nonexistent/news-0",
+        selected.url, "https://nonexistent.invalid/news-0",
         "optional feed URL was rewritten or decoded"
     );
-    // File-backed fixture links are evidence, not renderable delivery hyperlinks.
     let message = format!(
-        "## News\n\n- {}\n\nSource coverage - NEW: news.",
-        selected.title
+        "## News\n\n- [{}](<{}>)\n\nSource coverage - NEW: news.",
+        selected.title, selected.url
     );
     let prepared = assert_normal_prepared_plan(&database, &first_run.run_id, &message)?;
     let confirmed: DeliveryResult = decode(invoke_json(
@@ -89,7 +88,7 @@ fn assert_news_reoffer_and_failure(
     feed: &std::path::Path,
     selected_url: &str,
 ) -> Result<()> {
-    db.execute_batch("INSERT INTO source_state VALUES ('news','story-6','story-6','Old marker title','file:///nonexistent/news-6','2026-01-01','2026-01-01T00:00:00Z');")?;
+    db.execute_batch("INSERT INTO source_state VALUES ('news','story-6','story-6','Old marker title','https://nonexistent.invalid/news-6','2026-01-01','2026-01-01T00:00:00Z');")?;
     let marker = marker_bytes(db)?;
     write_news_feed(feed, true)?;
     let repeated: RunResult = decode(run_news(database)?)?;
@@ -293,13 +292,13 @@ fn write_news_feed(path: &std::path::Path, reordered: bool) -> Result<()> {
         };
         write!(
             body,
-            "<item><title>Story {index}{changed} - Outlet</title><link>file:///nonexistent/news-{index}</link><guid>story-{index}</guid><pubDate>{published}</pubDate></item>"
+            "<item><title>Story {index}{changed} - Outlet</title><link>https://nonexistent.invalid/news-{index}</link><guid>story-{index}</guid><pubDate>{published}</pubDate></item>"
         )?;
     }
     if reordered {
         write!(
             body,
-            "<item><title>Story 0 - Outlet</title><link>file:///nonexistent/exact-repeat</link><guid>repeat</guid><pubDate>{published}</pubDate></item>"
+            "<item><title>Story 0 - Outlet</title><link>https://nonexistent.invalid/exact-repeat</link><guid>repeat</guid><pubDate>{published}</pubDate></item>"
         )?;
     }
     for (name, date) in [
@@ -310,7 +309,7 @@ fn write_news_feed(path: &std::path::Path, reordered: bool) -> Result<()> {
     ] {
         write!(
             body,
-            "<item><title>{name}</title><link>file:///nonexistent/{name}</link><guid>{name}</guid>"
+            "<item><title>{name}</title><link>https://nonexistent.invalid/{name}</link><guid>{name}</guid>"
         )?;
         if !date.is_empty() {
             write!(body, "<pubDate>{date}</pubDate>")?;

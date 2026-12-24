@@ -996,8 +996,78 @@ fn assert_crash_recovery_paths(harness: &AutomationHarness) -> Result<()> {
         "recovered attempt marker was not cleared"
     );
 
+    assert_journaled_attempt_follows_the_database(harness, &db_str)?;
     assert_overlapping_active_and_pending_recovery(harness, &db_str)?;
     assert_resumed_selection_skips_agent(harness, &db_str)
+}
+
+fn assert_journaled_attempt_follows_the_database(
+    harness: &AutomationHarness,
+    db_str: &str,
+) -> Result<()> {
+    let run_count = || -> Result<i64> {
+        let db = rusqlite::Connection::open(&harness.database)?;
+        Ok(db.query_row("SELECT COUNT(*) FROM brief_run", [], |row| row.get(0))?)
+    };
+    let journal = |run_id: &str, result: &Value| -> Result<()> {
+        let marker = json!({
+            "schema_version": "siftwire-run-attempt/v1", "state": "invoking",
+            "attempted_at": "2026-08-11T12:00:00Z", "run_id": run_id,
+        });
+        fs::write(
+            harness.state.join("run-brief-result.json"),
+            result.to_string(),
+        )?;
+        fs::write(
+            harness.state.join("run-brief-attempt.json"),
+            marker.to_string(),
+        )?;
+        Ok(())
+    };
+    harness.set_news_feed("journal.xml", &[("Story J", "https://example.test/j")])?;
+    let committed = invoke_fixture(
+        &["brief", "--db", db_str],
+        &json!({"action": "run_brief", "dry_run": false}),
+    )?;
+    let committed_id = committed
+        .get("run_id")
+        .and_then(Value::as_str)
+        .context("committed run_id")?;
+    let before = run_count()?;
+    journal(committed_id, &committed)?;
+    let recovered = harness.run(&[], &[])?;
+    assert!(
+        recovered.status.success(),
+        "committed attempt was not recovered: {}",
+        text(&recovered.stderr)
+    );
+    assert_eq!(run_count()?, before, "a committed attempt collected again");
+    assert!(
+        harness
+            .state
+            .join("outbox/sent")
+            .join(format!("{}.json", sha256(committed_id)))
+            .is_file(),
+        "the recovered brief was not delivered"
+    );
+
+    journal("never-committed", &committed)?;
+    let recollected = harness.run(&[], &[])?;
+    assert!(
+        recollected.status.success(),
+        "an uncommitted attempt blocked the next run: {}",
+        text(&recollected.stderr)
+    );
+    assert_eq!(
+        run_count()?,
+        before.saturating_add(1),
+        "an uncommitted attempt must collect again"
+    );
+    assert!(
+        !harness.state.join("run-brief-attempt.json").exists(),
+        "the uncommitted attempt was not cleared"
+    );
+    Ok(())
 }
 
 fn assert_overlapping_active_and_pending_recovery(
@@ -1157,6 +1227,55 @@ fn restore_delivery_plan(database: &Path, plan: &SavedDeliveryPlan) -> Result<()
 }
 
 #[test]
+fn automation_delivers_despite_dirty_feed_items_and_unfinished_outbox_writes() -> Result<()> {
+    let harness = AutomationHarness::new()?;
+    harness.init_db()?;
+    harness.set_news_feed(
+        "dirty.xml",
+        &[
+            ("Control\u{7f}title", "https://example.test/a b"),
+            ("Script", "javascript:alert(1)"),
+        ],
+    )?;
+    let pending = harness.state.join("outbox/pending");
+    fs::create_dir_all(&pending)?;
+    fs::write(pending.join(".tmp.0123456789abcdef"), "{\"schema")?;
+    let output = harness.run(&[], &[])?;
+    assert!(
+        output.status.success(),
+        "dirty input bricked the run: {}",
+        text(&output.stderr)
+    );
+    assert_eq!(fs::read_dir(&pending)?.count(), 0, "pending is not empty");
+    assert_eq!(
+        fs::read_to_string(harness.state.join("outbox/tmp/.tmp.0123456789abcdef"))?,
+        "{\"schema",
+        "the unfinished write was not kept for inspection"
+    );
+    let brief = read_json(&retained_evidence_dir(&output)?.join("brief.json"))?;
+    let mut items = brief
+        .get("candidates")
+        .and_then(Value::as_array)
+        .context("candidates")?
+        .iter()
+        .map(|item| (item.get("title").cloned(), item.get("url").cloned()))
+        .collect::<Vec<_>>();
+    items.sort_by_key(|(title, _)| title.as_ref().map(ToString::to_string));
+    assert_eq!(
+        items,
+        [
+            (
+                Some(json!("Control title")),
+                Some(json!("https://example.test/a%20b"))
+            ),
+            (Some(json!("Script")), Some(json!(""))),
+        ],
+        "feed items were not normalized"
+    );
+    Ok(())
+}
+
+#[test]
 fn automation_outbox_retries_confirmation_without_resending_email() -> Result<()> {
     let harness = AutomationHarness::new()?;
     harness.init_db()?;
@@ -1189,7 +1308,7 @@ fn automation_outbox_retries_confirmation_without_resending_email() -> Result<()
     )?;
     assert_eq!(
         first_confirm_fail.status.code(),
-        Some(1),
+        Some(69),
         "missing delivery plan must fail confirm_delivery"
     );
     assert_eq!(line_count(&send_count), 1, "Mailgate should send once");
@@ -1266,8 +1385,12 @@ fn automation_failed_outbox_record_does_not_block_a_new_brief() -> Result<()> {
     let continued = harness.run(&[], &[("TEST_MAILGATE_FAIL_KEY", stuck_key)])?;
     assert_eq!(
         continued.status.code(),
-        Some(1),
-        "the stuck record must keep failing the run visibly"
+        Some(69),
+        "only the stuck record must keep failing the run visibly"
+    );
+    assert!(
+        text(&continued.stdout).contains("complete for SiftWire run"),
+        "the delivered brief was not reported"
     );
     assert_eq!(names(&pending_dir)?, stuck, "only the stuck record waits");
     assert_eq!(fs::read(&stuck_path)?, before, "stuck record was rewritten");

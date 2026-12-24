@@ -8,6 +8,7 @@ use crate::domain::{OutletPolicyIndex, SOURCE_KIND_SCHEDULE, Source};
 use crate::storage::SourceState;
 
 use super::dedup::CollectedItem;
+use super::feed::normalize_item;
 use super::health::{add_fetch_failure_warning, add_news_date_warning};
 use super::model::{FetchOutput, FetchedItem};
 use super::policy::apply_outlet_policies;
@@ -66,11 +67,16 @@ fn process_items(
         output.items.len()
     };
     let sports_updates = output.sports_updates;
+    let items = output
+        .items
+        .into_iter()
+        .filter_map(|item| normalize_item(source, item))
+        .collect();
     let (items, current_news) = if source.is_current_news() {
-        let (eligible, status) = select_current_news(output.items, now);
+        let (eligible, status) = select_current_news(items, now);
         (eligible, Some(status))
     } else {
-        (output.items, None)
+        (items, None)
     };
     let policy_result = apply_outlet_policies(source, items, policies);
     let next_state = if current_news.is_some() {

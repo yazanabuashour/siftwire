@@ -2,7 +2,7 @@ use jiff::Timestamp;
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
 use crate::contract::HealthDelta;
 
@@ -108,17 +108,13 @@ impl Store {
         Ok(logs)
     }
 
-    /// Compares current warnings with active persisted warnings and optionally stores the change.
+    /// Compares current warnings with active persisted warnings.
     ///
     /// # Errors
     ///
-    /// Returns an error when `SQLite` cannot read or atomically update warning state.
-    pub fn health_delta(
-        &self,
-        current: &BTreeMap<String, String>,
-        mutate: bool,
-    ) -> Result<HealthDelta> {
-        let prior = self.active_warnings()?;
+    /// Returns an error when `SQLite` cannot read warning state.
+    pub fn health_delta(&self, current: &BTreeMap<String, String>) -> Result<HealthDelta> {
+        let prior = active_warnings(&self.connection)?;
         let mut delta = HealthDelta::default();
         for (key, message) in current {
             if !prior.contains_key(key) {
@@ -132,80 +128,62 @@ impl Store {
         }
         delta.new_warnings.sort();
         delta.resolved_warnings.sort();
-        if mutate {
-            self.store_health_warnings(current, &prior)?;
-        }
         Ok(delta)
     }
+}
 
-    fn active_warnings(&self) -> Result<BTreeMap<String, String>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT key_name, message FROM health_warning WHERE active = 1")
-            .context("prepare active warning query")?;
-        let rows = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .context("query active warnings")?;
-        let mut warnings = BTreeMap::new();
-        for row in rows {
-            let (key, message) = row.context("read active warning row")?;
-            warnings.insert(key, message);
-        }
-        Ok(warnings)
+fn active_warnings(connection: &Connection) -> Result<BTreeMap<String, String>> {
+    let mut statement = connection
+        .prepare("SELECT key_name, message FROM health_warning WHERE active = 1")
+        .context("prepare active warning query")?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .context("query active warnings")?;
+    let mut warnings = BTreeMap::new();
+    for row in rows {
+        let (key, message) = row.context("read active warning row")?;
+        warnings.insert(key, message);
     }
+    Ok(warnings)
+}
 
-    fn store_health_warnings(
-        &self,
-        current: &BTreeMap<String, String>,
-        prior: &BTreeMap<String, String>,
-    ) -> Result<()> {
-        if current.is_empty() && prior.is_empty() {
-            return Ok(());
-        }
-        let now = format_timestamp(self.timestamp());
-        let transaction = self
-            .connection
-            .unchecked_transaction()
-            .context("begin health warning update")?;
-        if !current.is_empty() {
-            let mut activate = transaction
-                .prepare_cached(
-                    "INSERT INTO health_warning \
-                     (key_name, message, active, first_seen_at, last_seen_at) \
-                     VALUES (?1, ?2, 1, ?3, ?3) ON CONFLICT(key_name) DO UPDATE SET \
-                     message = excluded.message, \
-                     first_seen_at = CASE WHEN health_warning.active = 0 \
-                         THEN excluded.first_seen_at ELSE health_warning.first_seen_at END, \
-                     active = 1, \
-                     last_seen_at = excluded.last_seen_at, \
-                     resolved_at = NULL",
-                )
-                .context("prepare health warning activation")?;
-            for (key, message) in current {
-                activate
-                    .execute(params![key, message, now])
-                    .with_context(|| format!("activate health warning {key}"))?;
-            }
-        }
-        let mut resolved = prior
-            .keys()
-            .filter(|key| !current.contains_key(*key))
-            .peekable();
-        if resolved.peek().is_some() {
-            let mut resolve = transaction
-                .prepare_cached(
-                    "UPDATE health_warning SET active = 0, resolved_at = ?1, last_seen_at = ?1 \
-                     WHERE key_name = ?2",
-                )
-                .context("prepare health warning resolution")?;
-            for key in resolved {
-                resolve
-                    .execute(params![now, key])
-                    .with_context(|| format!("resolve health warning {key}"))?;
-            }
-        }
-        transaction.commit().context("commit health warning update")
+/// Activates the current warnings and resolves every other active one.
+pub(super) fn store_health_warnings_tx(
+    transaction: &Transaction<'_>,
+    current: &BTreeMap<String, String>,
+    now: &str,
+) -> Result<()> {
+    let prior = active_warnings(transaction)?;
+    let mut activate = transaction
+        .prepare_cached(
+            "INSERT INTO health_warning \
+             (key_name, message, active, first_seen_at, last_seen_at) \
+             VALUES (?1, ?2, 1, ?3, ?3) ON CONFLICT(key_name) DO UPDATE SET \
+             message = excluded.message, \
+             first_seen_at = CASE WHEN health_warning.active = 0 \
+                 THEN excluded.first_seen_at ELSE health_warning.first_seen_at END, \
+             active = 1, \
+             last_seen_at = excluded.last_seen_at, \
+             resolved_at = NULL",
+        )
+        .context("prepare health warning activation")?;
+    for (key, message) in current {
+        activate
+            .execute(params![key, message, now])
+            .with_context(|| format!("activate health warning {key}"))?;
     }
+    let mut resolve = transaction
+        .prepare_cached(
+            "UPDATE health_warning SET active = 0, resolved_at = ?1, last_seen_at = ?1 \
+             WHERE key_name = ?2",
+        )
+        .context("prepare health warning resolution")?;
+    for key in prior.keys().filter(|key| !current.contains_key(*key)) {
+        resolve
+            .execute(params![now, key])
+            .with_context(|| format!("resolve health warning {key}"))?;
+    }
+    Ok(())
 }
 
 pub(super) fn insert_fetch_logs_tx(

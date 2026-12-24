@@ -22,7 +22,9 @@ use crate::domain::{
     SCHEDULE_FILTER_STANDINGS_TOP_TWO, SCHEDULE_FORMAT_RIOT, SOURCE_KIND_SCHEDULE, Source,
 };
 
-use super::{DeliveryPlan, RUNTIME_CONFIG_MAX_DELIVERY_ITEMS, Store};
+use super::{
+    BriefRunCommit, CollectionBatch, DeliveryPlan, RUNTIME_CONFIG_MAX_DELIVERY_ITEMS, Store,
+};
 
 #[cfg(unix)]
 #[test]
@@ -203,19 +205,14 @@ fn reopening_preserves_configuration_state_and_delivery_evidence() -> Result<()>
         enabled: true,
         ..Source::default()
     })?;
-    store.record_collection_batch(
-        &[super::SourceState {
-            source_key: "feed".to_owned(),
-            latest_identity: "guid".to_owned(),
-            ..super::SourceState::default()
-        }],
-        &[],
-        &[],
-    )?;
     let run_id = store.start_run(false)?;
-    store.finalize_brief_run(
-        &run_id,
-        &[super::RunItemRow {
+    store.commit_brief_run(&BriefRunCommit {
+        run_id: run_id.clone(),
+        collection: CollectionBatch {
+            states: vec![feed_state("guid")],
+            ..CollectionBatch::default()
+        },
+        items: vec![super::RunItemRow {
             category: super::RUN_ITEM_CANDIDATE.to_owned(),
             source_key: "feed".to_owned(),
             kind: "rss".to_owned(),
@@ -223,10 +220,8 @@ fn reopening_preserves_configuration_state_and_delivery_evidence() -> Result<()>
             title: "Recorded story".to_owned(),
             ..super::RunItemRow::default()
         }],
-        &super::RunDeliveryContext::default(),
-        "ok",
-        Timestamp::default(),
-    )?;
+        ..BriefRunCommit::default()
+    })?;
     let message = "Exact email\r\n  Preserve spacing & punctuation.\n";
     let html = "<p>Exact email &amp; spacing</p>\r\n";
     let plan = DeliveryPlan {
@@ -311,7 +306,15 @@ fn malformed_stored_values_are_rejected_instead_of_adapted() -> Result<()> {
         store.recent_deliveries(1).is_err(),
         "malformed timestamp became zero time"
     );
-    store.record_collection_batch(&[], &[super::FetchLog::default()], &[])?;
+    let run_id = store.start_run(false)?;
+    store.commit_brief_run(&BriefRunCommit {
+        run_id,
+        collection: CollectionBatch {
+            fetch_logs: vec![super::FetchLog::default()],
+            ..CollectionBatch::default()
+        },
+        ..BriefRunCommit::default()
+    })?;
     store
         .connection
         .execute("UPDATE fetch_log SET selection_json = ''", [])?;
@@ -492,13 +495,10 @@ fn delivery_replay_returns_original_items_and_changed_messages_conflict() -> Res
 fn delivered_run_with_empty_plan_html_has_no_delivery_html() -> Result<()> {
     let (temp, store) = test_store()?;
     let run_id = store.start_run(false)?;
-    store.finalize_brief_run(
-        &run_id,
-        &[],
-        &super::RunDeliveryContext::default(),
-        "no items",
-        Timestamp::default(),
-    )?;
+    store.commit_brief_run(&BriefRunCommit {
+        run_id: run_id.clone(),
+        ..BriefRunCommit::default()
+    })?;
     let plan = delivery_plan(&run_id, "NO_REPLY", Vec::new());
     store.insert_delivery_plan(&plan)?;
     store.insert_delivery(&plan)?;
@@ -545,6 +545,27 @@ fn sports_delivery_evidence_does_not_enter_normal_recent_suppression() -> Result
     Ok(())
 }
 
+fn apply_warnings(
+    store: &Store,
+    warnings: &BTreeMap<String, String>,
+) -> Result<crate::contract::HealthDelta> {
+    let delta = store.health_delta(warnings)?;
+    store.commit_brief_run(&BriefRunCommit {
+        run_id: store.start_run(false)?,
+        warnings: warnings.clone(),
+        ..BriefRunCommit::default()
+    })?;
+    Ok(delta)
+}
+
+fn feed_state(identity: &str) -> super::SourceState {
+    super::SourceState {
+        source_key: "feed".to_owned(),
+        latest_identity: identity.to_owned(),
+        ..super::SourceState::default()
+    }
+}
+
 fn warning_row(store: &Store, key: &str) -> Result<(i64, String, String, Option<String>)> {
     store
         .connection
@@ -566,11 +587,11 @@ fn health_delta_previews_persists_and_resolves_by_warning_key() -> Result<()> {
         "Feed `a` failed this run (timeout)".to_owned(),
     )]);
     store.now = || Timestamp::new(1_700_000_001, 0).unwrap_or_default();
-    let preview = store.health_delta(&first, false)?;
+    let preview = store.health_delta(&first)?;
     assert_eq!(preview.new_warnings.len(), 1);
     assert_eq!(preview.resolved_warnings, Vec::<String>::new());
     assert_eq!(
-        store.health_delta(&first, true)?.new_warnings,
+        apply_warnings(&store, &first)?.new_warnings,
         preview.new_warnings
     );
     assert_eq!(
@@ -579,7 +600,7 @@ fn health_delta_previews_persists_and_resolves_by_warning_key() -> Result<()> {
         "initial activation did not record warning timestamps"
     );
     store.now = || Timestamp::new(1_700_000_002, 0).unwrap_or_default();
-    let unchanged = store.health_delta(&first, true)?;
+    let unchanged = apply_warnings(&store, &first)?;
     assert_eq!(unchanged.new_warnings, Vec::<String>::new());
     assert_eq!(unchanged.resolved_warnings, Vec::<String>::new());
     assert_eq!(
@@ -592,7 +613,7 @@ fn health_delta_previews_persists_and_resolves_by_warning_key() -> Result<()> {
         "Feed `b` failed this run (HTTP 502)".to_owned(),
     )]);
     store.now = || Timestamp::new(1_700_000_003, 0).unwrap_or_default();
-    let changed = store.health_delta(&second, true)?;
+    let changed = apply_warnings(&store, &second)?;
     assert_eq!(
         changed.new_warnings,
         ["Feed `b` failed this run (HTTP 502)"]
@@ -613,13 +634,58 @@ fn health_delta_previews_persists_and_resolves_by_warning_key() -> Result<()> {
     );
     store.now = || Timestamp::new(1_700_000_004, 0).unwrap_or_default();
     assert_eq!(
-        store.health_delta(&first, true)?.new_warnings,
+        apply_warnings(&store, &first)?.new_warnings,
         ["Feed `a` failed this run (timeout)"]
     );
     assert_eq!(
         warning_row(&store, "feed:a")?,
         (1, at(1_700_000_004), at(1_700_000_004), None),
         "reactivating a resolved warning did not reset first_seen_at"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_run_commit_leaves_markers_evidence_and_warnings_unchanged() -> Result<()> {
+    let (_temp, store) = test_store()?;
+    store.upsert_source(Source {
+        key: "feed".to_owned(),
+        label: "Feed".to_owned(),
+        kind: "rss".to_owned(),
+        url: "https://example.test/feed".to_owned(),
+        section: "news".to_owned(),
+        threshold: "always".to_owned(),
+        enabled: true,
+        ..Source::default()
+    })?;
+    let commit = |run_id: String, identity: &str| BriefRunCommit {
+        run_id,
+        collection: CollectionBatch {
+            states: vec![feed_state(identity)],
+            fetch_logs: vec![super::FetchLog::default()],
+            ..CollectionBatch::default()
+        },
+        warnings: BTreeMap::from([(identity.to_owned(), format!("Feed `{identity}` failed"))]),
+        ..BriefRunCommit::default()
+    };
+    store.commit_brief_run(&commit(store.start_run(false)?, "first"))?;
+    store
+        .commit_brief_run(&commit("unknown-run".to_owned(), "second"))
+        .err()
+        .context("a commit without its run row succeeded")?;
+    assert_eq!(
+        store
+            .list_source_states()?
+            .get("feed")
+            .map(|state| state.latest_identity.as_str()),
+        Some("first"),
+        "a failed commit advanced the source marker"
+    );
+    assert_eq!(store.recent_fetch_logs(10)?.len(), 1);
+    assert_eq!(
+        store.health_delta(&BTreeMap::new())?.resolved_warnings,
+        ["Feed `first` failed"],
+        "a failed commit changed active warnings"
     );
     Ok(())
 }
@@ -638,17 +704,21 @@ fn collection_batch_persists_http_cache_validators_by_cache_key() -> Result<()> 
         ..Source::default()
     })?;
     let key = "rss:marker:https://example.test/feed";
-    store.record_collection_batch(
-        &[],
-        &[],
-        &[super::HttpCacheUpdate::Store {
-            source_key: "feed".to_owned(),
-            cache_key: key.to_owned(),
-            etag: "\"v1\"".to_owned(),
-            last_modified: String::new(),
-            items_json: "[]".to_owned(),
-        }],
-    )?;
+    let run_id = store.start_run(false)?;
+    store.commit_brief_run(&BriefRunCommit {
+        run_id,
+        collection: CollectionBatch {
+            cache_updates: vec![super::HttpCacheUpdate::Store {
+                source_key: "feed".to_owned(),
+                cache_key: key.to_owned(),
+                etag: "\"v1\"".to_owned(),
+                last_modified: String::new(),
+                items_json: "[]".to_owned(),
+            }],
+            ..CollectionBatch::default()
+        },
+        ..BriefRunCommit::default()
+    })?;
     assert_eq!(
         store
             .list_http_cache_validators()?
@@ -693,7 +763,13 @@ fn finalization_prunes_old_delivered_evidence_while_preserving_deliveries_and_un
             title: format!("Story {index}"),
             ..super::RunItemRow::default()
         };
-        store.finalize_brief_run(&run_id, &[item], &context, "ok", tick)?;
+        store.commit_brief_run(&BriefRunCommit {
+            run_id: run_id.clone(),
+            items: vec![item],
+            context: context.clone(),
+            last_check: tick,
+            ..BriefRunCommit::default()
+        })?;
         if index != 1 && index < 32 {
             let plan = delivery_plan(&run_id, "body", Vec::new());
             store.insert_delivery_plan(&plan)?;

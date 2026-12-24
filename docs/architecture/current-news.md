@@ -15,7 +15,7 @@ or a new capacity limit.
 
 For optional RSS, collection follows these steps:
 
-1. Parses the whole fetched feed and keeps original item links.
+1. Parses the whole fetched feed and keeps original HTTP(S) item links.
 2. Retains publication timestamps in the inclusive interval from collection
    time minus 24 hours through collection time. RSS uses declared publication
    metadata. Atom uses `published`, not `updated` alone. Missing or invalid dates,
@@ -28,7 +28,7 @@ For optional RSS, collection follows these steps:
    publication date does not make a delivered thread eligible again.
 5. Collapses exact nonempty absolute URLs across sources. Exact normalized
    headlines collapse only within the effective `dedup_group`, which defaults
-   to the source key. Relative URL equality matches only within the same source.
+   to the source key. Relative links resolve against their source URL first.
    Newer publication wins before the lower `priority_rank` breaks a tie.
 6. Suppresses exact normalized headlines from confirmed normal deliveries in the
    preceding 24 hours. Outside the forum rule, a changed headline at a reused URL

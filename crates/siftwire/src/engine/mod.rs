@@ -14,6 +14,7 @@ mod schedule;
 mod selection;
 
 pub use dedup::{CollectedItem, cap_candidates_per_source, classify};
+pub use feed::is_deliverable_link;
 pub use fetcher::{Fetcher, source_fetch_host};
 pub use forum::suppress_delivered_forum_threads;
 pub use health::{

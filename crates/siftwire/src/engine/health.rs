@@ -1,11 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract::{BriefItem, CurrentNewsStatus, FetchStatus, HealthDelta};
-use crate::domain::Source;
+use crate::domain::{Reporting, Source};
 use crate::storage::FetchLog;
 
 #[must_use]
-pub fn build_health_footnote(delta: &HealthDelta, statuses: &[FetchStatus]) -> String {
+pub fn build_health_footnote(
+    delta: &HealthDelta,
+    statuses: &[FetchStatus],
+    sources: &[Source],
+) -> String {
+    // A schedule without games in its window is normal; an empty feed is not.
+    let schedules = sources
+        .iter()
+        .filter(|source| source.reporting() == Reporting::Sports)
+        .map(|source| source.key.as_str())
+        .collect::<BTreeSet<_>>();
     let unavailable = statuses
         .iter()
         .filter(|status| status.status == "error")
@@ -14,7 +24,9 @@ pub fn build_health_footnote(delta: &HealthDelta, statuses: &[FetchStatus]) -> S
     let empty = statuses
         .iter()
         .filter(|status| {
-            status.status == "ok" && status.items == 0 && status.current_news.is_some()
+            status.status == "ok"
+                && status.items == 0
+                && !schedules.contains(status.source_key.as_str())
         })
         .map(|status| status.source_key.clone())
         .collect::<BTreeSet<_>>();
@@ -42,7 +54,7 @@ pub fn build_health_footnote(delta: &HealthDelta, statuses: &[FetchStatus]) -> S
     }
     if !empty.is_empty() {
         parts.push(format!(
-            "EMPTY NEWS FEEDS: {}",
+            "EMPTY FEEDS: {}",
             join_warning_sources(&empty.into_iter().collect::<Vec<_>>())
         ));
     }

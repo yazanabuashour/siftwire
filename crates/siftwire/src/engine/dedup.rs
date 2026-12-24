@@ -1,7 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use feed_url::Url;
 use jiff::Timestamp;
 
 use crate::contract::{BriefItem, SuppressedItem};
@@ -72,12 +71,6 @@ struct DedupEntry {
     published_at: Option<Timestamp>,
 }
 
-enum SeenUrl {
-    SingleSource(String),
-    Absolute,
-    RelativeSources(HashSet<String>),
-}
-
 fn collapse_duplicates(items: Vec<CollectedItem>) -> (Vec<CollectedItem>, Vec<SuppressedItem>) {
     let mut entries = items
         .into_iter()
@@ -90,7 +83,8 @@ fn collapse_duplicates(items: Vec<CollectedItem>) -> (Vec<CollectedItem>, Vec<Su
         compare_parsed_dates(left.published_at, right.published_at)
             .then_with(|| compare_preference_entry(left, right))
     });
-    let mut seen_urls = HashMap::<String, SeenUrl>::with_capacity(entries.len());
+    // Normalized links are absolute or empty; linkless items have no link identity.
+    let mut seen_urls = HashSet::<String>::with_capacity(entries.len());
     let mut seen_group_titles = HashSet::<(String, String)>::with_capacity(entries.len());
     let mut representatives = Vec::with_capacity(entries.len());
     let mut suppressed = Vec::new();
@@ -101,11 +95,8 @@ fn collapse_duplicates(items: Vec<CollectedItem>) -> (Vec<CollectedItem>, Vec<Su
         if group_title
             .as_ref()
             .is_some_and(|key| seen_group_titles.contains(key))
-            || !claim_url(
-                &mut seen_urls,
-                &entry.item.brief_item.url,
-                &entry.item.source.key,
-            )
+            || (!entry.item.brief_item.url.is_empty()
+                && !seen_urls.insert(entry.item.brief_item.url.clone()))
         {
             suppressed.push(suppressed_item(
                 &entry.item.brief_item,
@@ -124,34 +115,6 @@ fn collapse_duplicates(items: Vec<CollectedItem>) -> (Vec<CollectedItem>, Vec<Su
         .map(|entry| entry.item)
         .collect();
     (candidates, suppressed)
-}
-
-fn claim_url(seen_urls: &mut HashMap<String, SeenUrl>, url: &str, source_key: &str) -> bool {
-    if url.is_empty() {
-        return true;
-    }
-    match seen_urls.get_mut(url) {
-        None => {
-            seen_urls.insert(url.to_owned(), SeenUrl::SingleSource(source_key.to_owned()));
-            true
-        }
-        Some(SeenUrl::Absolute) => false,
-        Some(seen @ SeenUrl::SingleSource(_)) => {
-            if let SeenUrl::SingleSource(first_source) = seen {
-                if first_source == source_key {
-                    return false;
-                }
-                if Url::parse(url).is_ok() {
-                    *seen = SeenUrl::Absolute;
-                    return false;
-                }
-                let first = std::mem::take(first_source);
-                *seen = SeenUrl::RelativeSources(HashSet::from([first, source_key.to_owned()]));
-            }
-            true
-        }
-        Some(SeenUrl::RelativeSources(sources)) => sources.insert(source_key.to_owned()),
-    }
 }
 
 fn effective_group(source: &Source) -> &str {

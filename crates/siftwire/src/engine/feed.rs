@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail, ensure};
 use feed_rs::model::{Entry, FeedType, Link};
+use feed_url::Url;
 use quick_xml::NsReader;
 use quick_xml::encoding::DecodingReader;
 use quick_xml::events::Event;
@@ -530,6 +531,49 @@ const fn valid_xml_character(code: u32) -> bool {
         code,
         0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x1_0000..=0x10_FFFF
     )
+}
+
+/// Makes one item deliverable: a title without control characters and an HTTP(S) or empty link.
+///
+/// The identity keeps the feed's spelling because saved markers match it exactly.
+pub(super) fn normalize_item(source: &Source, mut item: FetchedItem) -> Option<FetchedItem> {
+    if item.title.chars().any(char::is_control) {
+        item.title = clean_text(&item.title.replace(char::is_control, " "));
+    }
+    if item.title.is_empty() {
+        return None;
+    }
+    if !is_deliverable_link(&item.url) {
+        item.url = resolve_link(&source.url, &item.url).unwrap_or_default();
+    }
+    Some(item)
+}
+
+fn resolve_link(base: &str, link: &str) -> Option<String> {
+    let resolved = match Url::parse(link) {
+        Ok(url) => url,
+        Err(_relative) => Url::parse(base).ok()?.join(link).ok()?,
+    };
+    let resolved = String::from(resolved);
+    is_deliverable_link(&resolved).then_some(resolved)
+}
+
+/// Whether a link can be delivered as written; an empty link marks a linkless item.
+#[must_use]
+pub fn is_deliverable_link(link: &str) -> bool {
+    if link.is_empty() {
+        return true;
+    }
+    link.strip_prefix("https://")
+        .or_else(|| link.strip_prefix("http://"))
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.chars().any(|character| {
+                    character.is_control()
+                        || character.is_whitespace()
+                        || matches!(character, '<' | '>')
+                })
+        })
 }
 
 fn clean_text(value: &str) -> String {

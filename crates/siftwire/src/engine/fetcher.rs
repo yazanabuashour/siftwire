@@ -125,8 +125,9 @@ impl Fetcher {
         source: &Source,
         validator: Option<&HttpValidator>,
     ) -> Result<FetchOutput> {
+        // The filter for prereleases runs after the fetch, so take GitHub's largest page.
         let endpoint = format!(
-            "https://api.github.com/repos/{}/releases?per_page=10",
+            "https://api.github.com/repos/{}/releases?per_page=100",
             source.repo
         );
         let cache_key = format!("github:{endpoint}");

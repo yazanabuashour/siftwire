@@ -149,7 +149,10 @@ kind auto-detects RSS and Atom documents. Fields are `key`, `label`, `kind`,
 `outlet_extraction`, `dedup_group`, `priority_rank`, `release_url_prefixes`,
 `schedule_format`, `schedule_filter`, and `api_key`. A `github_release` source requires `repo`
 as `owner/name` and rejects a nonempty `url`. The runner derives the public
-GitHub releases endpoint. All feeds preserve original links.
+GitHub releases endpoint and reads the latest 100 releases, so prereleases rarely
+hide a stable one. Feeds preserve original HTTP(S) links. Relative links resolve
+against the source URL, and links that cannot become HTTP(S) are left empty.
+Control characters in titles become spaces.
 Publisher extraction accepts `none` or `title_suffix`. Section values `releases`,
 `blogs`, `forums`, and the [Health & Community values](#health--community)
 select dedicated delivery groups. GitHub releases always use Releases by kind;
@@ -278,7 +281,7 @@ Feed summaries are normalized to plain text (HTML tags stripped, Google News
 wrapper summaries dropped, and text capped at 240 characters). The runner omits
 absent summaries.
 
-`health_footnote` lists current failed checks and empty optional news feeds as
+`health_footnote` lists current failed checks and empty feeds, except schedules, as
 well as health transitions. A successful empty feed does not establish an
 absence of news. Continuing failures remain visible even without a new warning.
 The runner records `runtime_config.last_check` for durable collections. It does not
@@ -341,11 +344,12 @@ Durable `run_brief` calls against the same database serialize collection and
 evidence publication with a file lock. Unix uses the database inode; Windows uses
 a lock sidecar beside the canonical database path so locking cannot block SQLite's
 own handle. A waiting call reads configuration and markers after the earlier call
-finishes. Process exit releases the lock;
-interruption does not roll back published state. Dry runs do not take this lock.
+finishes. Process exit releases the lock. Dry runs do not take this lock.
 
-`run_brief` can change run, Required latest-seen, fetch, and health state before
-a caller receives its result. Automatic retry after an interruption or uncertain
+`run_brief` publishes Required latest-seen markers, fetch evidence, health state,
+run items, and delivery context in one transaction. Interruption before that
+commit changes none of them and leaves only a `running` run row. The commit can
+still happen before a caller receives the result. Automatic retry after an interruption or uncertain
 outcome is unsafe. The caller saves the result, chooses candidate indexes, and
 calls `prepare_delivery`. The prepared plan survives interruption and supplies
 complete transport bodies. Only after transport acceptance does the caller

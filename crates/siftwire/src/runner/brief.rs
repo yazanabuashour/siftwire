@@ -20,8 +20,8 @@ use crate::engine::{
 };
 use crate::storage::RUN_ITEM_ANNOTATION;
 use crate::storage::{
-    Delivery, FetchLog, HttpValidator, RUN_ITEM_CANDIDATE, RUN_ITEM_DROPPED, RUN_ITEM_MUST_INCLUDE,
-    RunDeliveryContext, RunItemRow, Store,
+    BriefRunCommit, CollectionBatch, Delivery, FetchLog, HttpValidator, RUN_ITEM_CANDIDATE,
+    RUN_ITEM_DROPPED, RUN_ITEM_MUST_INCLUDE, RunDeliveryContext, RunItemRow, Store,
 };
 
 use super::delivery;
@@ -51,12 +51,31 @@ pub(super) fn run_action(
 }
 
 fn run(paths: Paths, store: &Store, dry_run: bool) -> Result<BriefResult> {
+    let collection = collect(paths, store, dry_run)?;
+    if let Some(commit) = &collection.commit {
+        store.commit_brief_run(commit)?;
+    }
+    Ok(collection.result)
+}
+
+/// A finished collection; its evidence becomes durable only when the caller commits it.
+pub(super) struct Collection {
+    pub result: BriefResult,
+    /// Absent for dry runs and rejected requests.
+    pub commit: Option<BriefRunCommit>,
+}
+
+/// Collects a brief while holding the durable collection lock until `store` closes.
+pub(super) fn collect(paths: Paths, store: &Store, dry_run: bool) -> Result<Collection> {
     if !dry_run {
         store.lock_collection()?;
     }
     let sources = store.list_sources(true)?;
     if sources.is_empty() {
-        return Ok(delivery::rejected(paths, "no enabled sources configured"));
+        return Ok(Collection {
+            result: delivery::rejected(paths, "no enabled sources configured"),
+            commit: None,
+        });
     }
     let previous = store.recent_deliveries(2)?;
     let run_id = if dry_run {
@@ -97,7 +116,7 @@ fn run(paths: Paths, store: &Store, dry_run: bool) -> Result<BriefResult> {
     }
     accumulator.warnings.append(&mut options.warnings);
     let health_delta = finish_health(store, &sources, &mut accumulator, dry_run)?;
-    let health_footnote = build_health_footnote(&health_delta, &accumulator.statuses);
+    let health_footnote = build_health_footnote(&health_delta, &accumulator.statuses, &sources);
     let sports_updates = prepare_sports_updates(std::mem::take(&mut accumulator.sports_updates));
     let sports_section = render_sports_section(&sports_updates, &options.sports.timezone);
     accumulator
@@ -109,12 +128,21 @@ fn run(paths: Paths, store: &Store, dry_run: bool) -> Result<BriefResult> {
         sports_updates.len(),
         &health_footnote,
     );
-    if !dry_run {
-        let context = delivery_context(&options, &sports_updates, &health_footnote)?;
-        store.finalize_brief_run(&run_id, &run_rows, &context, &summary, now)?;
-    }
+    let commit = if dry_run {
+        None
+    } else {
+        Some(BriefRunCommit {
+            run_id: run_id.clone(),
+            collection: accumulator.batch,
+            warnings: accumulator.warnings,
+            items: run_rows,
+            context: delivery_context(&options, &sports_updates, &health_footnote)?,
+            summary: summary.clone(),
+            last_check: now,
+        })
+    };
     let candidate_slots = usize::try_from(options.max_delivery_items).unwrap_or_default();
-    Ok(BriefResult {
+    let result = BriefResult {
         paths,
         run_id,
         must_include: classified.must_include,
@@ -135,7 +163,8 @@ fn run(paths: Paths, store: &Store, dry_run: bool) -> Result<BriefResult> {
         candidate_slots,
         summary,
         ..BriefResult::default()
-    })
+    };
+    Ok(Collection { result, commit })
 }
 
 fn recent_sent_items(store: &Store, now: Timestamp) -> Result<Vec<crate::storage::StoredSentItem>> {
@@ -152,6 +181,7 @@ struct Accumulator {
     suppressed_policy: Vec<SuppressedPolicyItem>,
     statuses: Vec<FetchStatus>,
     warnings: BTreeMap<String, String>,
+    batch: CollectionBatch,
 }
 
 fn finish_health(
@@ -161,14 +191,15 @@ fn finish_health(
     dry_run: bool,
 ) -> Result<HealthDelta> {
     if !dry_run {
-        let logs = store.recent_fetch_logs(500)?;
+        let mut logs = store.recent_fetch_logs(500)?;
+        logs.extend(accumulator.batch.fetch_logs.iter().cloned());
         add_recurring_failure_warnings(
             &logs,
             &enabled_source_keys(sources),
             &mut accumulator.warnings,
         );
     }
-    store.health_delta(&accumulator.warnings, !dry_run)
+    store.health_delta(&accumulator.warnings)
 }
 
 fn collect_sources(
@@ -186,9 +217,6 @@ fn collect_sources(
     let fetcher = Fetcher::new();
     let outputs = fetch_sources(&fetcher, sources, &validators, now, sports_options);
     let mut accumulator = Accumulator::default();
-    let mut next_states = Vec::new();
-    let mut fetch_logs = Vec::with_capacity(sources.len());
-    let mut cache_updates = Vec::new();
     for (source, output) in sources.iter().zip(outputs) {
         let mut output = fetcher.hydrate_not_modified(store, source, output, now, sports_options);
         let cache_update = output
@@ -201,13 +229,13 @@ fn collect_sources(
         let outcome = process_source(source, output, &policy_index, state, now);
         if !dry_run {
             if let Some(next_state) = outcome.next_state {
-                next_states.push(next_state);
+                accumulator.batch.states.push(next_state);
             }
             if let Some(update) = cache_update {
-                cache_updates.push(update);
+                accumulator.batch.cache_updates.push(update);
             }
             let fetch_status = &outcome.status;
-            fetch_logs.push(FetchLog {
+            accumulator.batch.fetch_logs.push(FetchLog {
                 run_id: run_id.to_owned(),
                 source_label: fetch_status.source_label.clone(),
                 source_key: fetch_status.source_key.clone(),
@@ -226,9 +254,6 @@ fn collect_sources(
             .extend(outcome.suppressed_policy);
         accumulator.warnings.extend(outcome.warnings);
         accumulator.statuses.push(outcome.status);
-    }
-    if !dry_run {
-        store.record_collection_batch(&next_states, &fetch_logs, &cache_updates)?;
     }
     Ok(accumulator)
 }

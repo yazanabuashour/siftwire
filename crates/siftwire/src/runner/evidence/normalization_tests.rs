@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use super::*;
 use crate::contract::{BriefRequest, Paths, SportsUpdate};
-use crate::storage::{RunDeliveryContext, Store};
+use crate::storage::{BriefRunCommit, RunDeliveryContext, Store};
 use anyhow::{Context, Result};
 
 fn normalized_fixture() -> Result<(tempfile::TempDir, Store, String)> {
@@ -39,7 +39,7 @@ fn normalized_fixture() -> Result<(tempfile::TempDir, Store, String)> {
         sports_timezone: "UTC".to_owned(),
         health_footnote: String::new(),
     };
-    let rows = [
+    let items = vec![
         RunItemRow {
             category: RUN_ITEM_CANDIDATE.to_owned(),
             kind: "rss".to_owned(),
@@ -55,7 +55,12 @@ fn normalized_fixture() -> Result<(tempfile::TempDir, Store, String)> {
             ..RunItemRow::default()
         },
     ];
-    store.finalize_brief_run(&run_id, &rows, &context, "fixture", Timestamp::default())?;
+    store.commit_brief_run(&BriefRunCommit {
+        run_id: run_id.clone(),
+        items,
+        context,
+        ..BriefRunCommit::default()
+    })?;
     Ok((temp, store, run_id))
 }
 

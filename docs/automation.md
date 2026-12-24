@@ -56,9 +56,13 @@ The automation runner strips Resend credentials from child processes
 
 ## Understand what can retry
 
-- **Collection:** `run_brief` is not retry-safe. `run-brief-attempt.json` marks
-  an invocation in progress. If a run ends without a usable result, the next run
-  refuses to collect until you reconcile that marker.
+- **Collection:** source markers, fetch evidence, warnings, and the brief commit in
+  one database transaction, so a run that stops earlier changes nothing and the
+  next run collects again. `run-brief-result.json` and `run-brief-attempt.json`,
+  which names the run ID, bracket that commit. The next run resumes the saved
+  result if the run committed, and otherwise clears the attempt. Only an attempt
+  without a run ID, written by v0.17.0 or earlier, can still need manual
+  reconciliation.
 - **Selection:** No candidates or zero optional capacity skips the agent and records an
   empty selection with its reason. `active-job.json` saves the brief and later the chosen indexes,
   so the next run resumes without collecting. An invalid selection retries up to
@@ -68,12 +72,31 @@ The automation runner strips Resend credentials from child processes
   `siftwire-v2-` idempotency key. Each run retries pending records first. A
   failed or expired record stays pending and makes the run exit nonzero, but the
   run still collects and delivers a new brief, then retries the record once more.
+  If only an earlier record failed, the run [exits 69](#read-the-exit-status).
   Its stories enter delivery history only once confirmed, so a newer brief can
   repeat them. Accepted email is never resent.
   Attempt counts are diagnostics, not a retry budget.
 
 Unsupported or malformed records stop the run and stay unchanged. The launcher
-never resets counters, rewrites keys, or imports old state.
+never resets counters, rewrites keys, or imports old state. Outbox records are
+written through `outbox/tmp/`, so a crash cannot leave a partial record in
+`outbox/pending/`. A run moves any `.tmp.*` file that an earlier release left
+there to `outbox/tmp/`.
+
+## Read the exit status
+
+| Status | Meaning | Rerun |
+| ------ | ------- | ----- |
+| 0      | The brief was delivered, or there was nothing to send | |
+| 1      | The run failed; its saved progress resumes | Safe |
+| 64     | Unknown arguments | No |
+| 69     | The brief was delivered, but an earlier outbox record is still undelivered | Collects and selects again; wait for the next scheduled run |
+| 70     | Durable state is unsupported or malformed | No; reconcile it first |
+| 75     | Another run holds the lock | Safe |
+| 127    | `agent-run` or `mailgate` is missing | After installing it |
+
+With systemd, list both statuses that a restart cannot fix:
+`RestartPreventExitStatus=69 70`. The unit still fails, so monitoring reports it.
 
 ## Inspect a run
 

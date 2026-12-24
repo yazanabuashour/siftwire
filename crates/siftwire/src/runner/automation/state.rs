@@ -12,11 +12,17 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::contract::{CAPABILITY_CURRENT_NEWS, CAPABILITY_PREPARED_DELIVERY, RUNNER_PROTOCOL};
+use crate::contract::{
+    CAPABILITY_CURRENT_NEWS, CAPABILITY_PREPARED_DELIVERY, Paths, RUNNER_PROTOCOL,
+};
+use crate::engine::is_deliverable_link;
+use crate::storage::Store;
 
 use super::{AutomationError, EXIT_TEMPFAIL, outbox, selector};
 
 pub(super) const ACTIVE_JOB_SCHEMA: &str = "siftwire-active-job/v2";
+/// Names an unfinished atomic write.
+pub(super) const TEMP_PREFIX: &str = ".tmp.";
 pub(super) const ATTEMPT_SCHEMA: &str = "siftwire-run-attempt/v1";
 
 pub(super) struct StatePaths {
@@ -67,6 +73,9 @@ struct AttemptMarker {
     schema_version: String,
     state: String,
     attempted_at: String,
+    /// Absent in attempts from before collection committed in one transaction.
+    #[serde(default)]
+    run_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,12 +140,15 @@ pub(super) fn open_private_write(path: &Path) -> Result<File> {
 }
 
 pub(super) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    write_atomic_via(parent_dir(path), path, content)
+}
+
+/// Replaces `path` through a temporary file in `staging`, a directory on the same filesystem.
+pub(super) fn write_atomic_via(staging: &Path, path: &Path, content: &[u8]) -> Result<()> {
+    let parent = parent_dir(path);
     create_private_dir_all(parent)?;
-    let (temp_path, mut file) = create_temp_private_file(parent)?;
+    create_private_dir_all(staging)?;
+    let (temp_path, mut file) = create_temp_private_file(staging)?;
     let write_result = (|| -> Result<()> {
         file.write_all(content)
             .with_context(|| format!("write {}", temp_path.display()))?;
@@ -145,6 +157,9 @@ pub(super) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         drop(file);
         fs::rename(&temp_path, path).with_context(|| format!("replace {}", path.display()))?;
         sync_dir(parent)?;
+        if staging != parent {
+            sync_dir(staging)?;
+        }
         Ok(())
     })();
     if write_result.is_err() {
@@ -153,10 +168,24 @@ pub(super) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     write_result
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub(super) fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    write_json_atomic_via(parent_dir(path), path, value)
+}
+
+pub(super) fn write_json_atomic_via<T: Serialize + ?Sized>(
+    staging: &Path,
+    path: &Path,
+    value: &T,
+) -> Result<()> {
     let mut encoded = serde_json::to_vec(value).context("encode JSON")?;
     encoded.push(b'\n');
-    write_atomic(path, &encoded)
+    write_atomic_via(staging, path, &encoded)
 }
 
 fn random_hex<const N: usize>() -> Result<String> {
@@ -172,7 +201,7 @@ fn random_hex<const N: usize>() -> Result<String> {
 fn create_temp_private_file(parent: &Path) -> Result<(PathBuf, File)> {
     for _attempt in 0..32_u8 {
         let suffix = random_hex::<8>()?;
-        let candidate = parent.join(format!(".tmp.{suffix}"));
+        let candidate = parent.join(format!("{TEMP_PREFIX}{suffix}"));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -411,27 +440,8 @@ fn is_representable_item(item: &Value) -> bool {
     let valid_url = object
         .get("url")
         .and_then(Value::as_str)
-        .is_some_and(is_representable_url);
+        .is_some_and(is_deliverable_link);
     valid_title && valid_url
-}
-
-fn is_representable_url(url: &str) -> bool {
-    if url.chars().any(char::is_control) {
-        return false;
-    }
-    if url.is_empty() {
-        return true;
-    }
-    let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest
-            .chars()
-            .all(|ch| ch != '<' && ch != '>' && !ch.is_whitespace())
 }
 
 // Linkless items have no URL identity; candidate indexes distinguish them.
@@ -465,14 +475,14 @@ pub(super) fn normalize_brief(brief: &mut Map<String, Value>) {
     }
 }
 
-pub(super) fn validate_attempt_marker_file(path: &Path) -> bool {
+fn read_attempt_marker(path: &Path) -> Option<AttemptMarker> {
     if !is_regular_file_no_follow(path) {
-        return false;
+        return None;
     }
     fs::read(path)
         .ok()
         .and_then(|bytes| parse_single_json::<AttemptMarker>(&bytes).ok())
-        .is_some_and(|marker| {
+        .filter(|marker| {
             marker.schema_version == ATTEMPT_SCHEMA
                 && marker.state == "invoking"
                 && !marker.attempted_at.is_empty()
@@ -531,7 +541,7 @@ pub(super) fn require_current_durable_state(
         let _job = read_active_job(&paths.active_job).map_err(AutomationError::software)?;
     }
     if path_exists_or_symlink(&paths.attempt_marker)
-        && !validate_attempt_marker_file(&paths.attempt_marker)
+        && read_attempt_marker(&paths.attempt_marker).is_none()
     {
         return Err(AutomationError::software(format!(
             "incompatible durable run attempt: {}",
@@ -570,11 +580,13 @@ pub(super) fn sorted_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-pub(super) fn write_attempt_marker(paths: &StatePaths) -> Result<()> {
+/// Brackets one run's database commit; the run ID later tells whether that commit happened.
+pub(super) fn write_attempt_marker(paths: &StatePaths, run_id: &str) -> Result<()> {
     let marker = json!({
         "schema_version": ATTEMPT_SCHEMA,
         "state": "invoking",
         "attempted_at": super::now_utc_z(),
+        "run_id": run_id,
     });
     write_json_atomic(&paths.attempt_marker, &marker)
 }
@@ -597,22 +609,31 @@ pub(super) fn clear_active_job(paths: &StatePaths) -> Result<()> {
     sync_dir(&paths.state_root)
 }
 
-pub(super) fn recover_attempt(paths: &StatePaths) -> Result<(), AutomationError> {
+pub(super) fn recover_attempt(paths: &StatePaths, db_paths: &Paths) -> Result<(), AutomationError> {
     if !path_exists_or_symlink(&paths.attempt_marker) {
         return Ok(());
     }
-    if !validate_attempt_marker_file(&paths.attempt_marker) {
-        return Err(AutomationError::software(format!(
+    let marker = read_attempt_marker(&paths.attempt_marker).ok_or_else(|| {
+        AutomationError::software(format!(
             "incompatible durable run attempt: {}",
             paths.attempt_marker.display()
-        )));
-    }
+        ))
+    })?;
     if is_regular_file_no_follow(&paths.active_job) {
         return clear_attempt(paths)
             .map_err(|error| AutomationError::fail(format!("clear attempt: {error:#}")));
     }
+    if let Some(run_id) = &marker.run_id
+        && !run_is_committed(db_paths, run_id)?
+    {
+        eprintln!(
+            "siftwire automation: SiftWire run {run_id} stopped before its commit; collecting again"
+        );
+        return clear_attempt(paths)
+            .map_err(|error| AutomationError::fail(format!("clear attempt: {error:#}")));
+    }
     if !is_regular_file_no_follow(&paths.attempt_result)
-        || !is_regular_file_no_follow(&paths.attempt_stderr)
+        || (marker.run_id.is_none() && !is_regular_file_no_follow(&paths.attempt_stderr))
     {
         return Err(AutomationError::software(format!(
             "run_brief has an uncertain durable attempt; refusing an unsafe retry: {}",
@@ -645,6 +666,13 @@ pub(super) fn recover_attempt(paths: &StatePaths) -> Result<(), AutomationError>
     write_active_job(paths, &job)
         .map_err(|error| AutomationError::fail(format!("save active job: {error:#}")))?;
     clear_attempt(paths).map_err(|error| AutomationError::fail(format!("clear attempt: {error:#}")))
+}
+
+fn run_is_committed(db_paths: &Paths, run_id: &str) -> Result<bool, AutomationError> {
+    Store::open(&db_paths.database_path)
+        .and_then(|store| store.delivery_preparation(run_id))
+        .map(|run| run.is_some_and(|run| run.status == "ok"))
+        .map_err(|error| AutomationError::fail(format!("read run {run_id}: {error:#}")))
 }
 
 #[cfg(test)]

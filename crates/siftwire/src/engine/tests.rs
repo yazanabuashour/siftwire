@@ -15,7 +15,7 @@ use crate::domain::{OutletPolicy, OutletPolicyIndex, Source};
 use crate::storage::{FetchLog, SourceState, StoredSentItem};
 
 use super::dedup::{ClassifiedItems, classify};
-use super::feed::parse_feed;
+use super::feed::{is_deliverable_link, normalize_item, parse_feed};
 use super::fetcher::process_feed_items;
 use super::health::{add_recurring_failure_warnings, build_health_footnote};
 use super::model::FetchedItem;
@@ -371,24 +371,32 @@ fn same_run_exact_url_dedupes_different_titles() -> Result<()> {
 }
 
 #[test]
-fn same_run_relative_urls_do_not_cross_source_boundaries() -> Result<()> {
-    let mut first = source("first");
-    first.dedup_group = "shared".to_owned();
-    let second = Source {
-        dedup_group: "shared".to_owned(),
-        ..source("second")
+fn normalized_items_have_clean_titles_and_deliverable_links() -> Result<()> {
+    let feed = Source {
+        url: "https://feed.test/blog/feed.xml".to_owned(),
+        ..source("feed")
     };
-
-    let classified = classify_and_dedupe(vec![
-        collected(&first, "First status", "/status")?,
-        collected(&second, "Second status", "/status")?,
-    ]);
-
-    assert_eq!(
-        classified.candidates.len(),
-        2,
-        "relative URLs crossed source boundaries"
-    );
+    for (link, expected) in [
+        ("https://feed.test/a^b?x=1", "https://feed.test/a^b?x=1"),
+        ("/status", "https://feed.test/status"),
+        ("post?id=1", "https://feed.test/blog/post?id=1"),
+        ("//cdn.test/x", "https://cdn.test/x"),
+        ("https://feed.test/a b", "https://feed.test/a%20b"),
+        ("HTTPS://Feed.test/x", "https://feed.test/x"),
+        ("javascript:alert(1)", ""),
+        ("mailto:editor@feed.test", ""),
+        ("https://", ""),
+        ("", ""),
+    ] {
+        let item = normalize_item(&feed, fetched("Title", link, "saved-marker"))
+            .with_context(|| format!("dropped {link:?}"))?;
+        assert_eq!(item.url, expected, "{link:?}");
+        assert!(is_deliverable_link(&item.url), "{link:?}");
+        assert_eq!(item.identity, "saved-marker", "{link:?}");
+    }
+    let controls = normalize_item(&feed, fetched("A\u{1}\u{85} B\u{7f}", "", "id"));
+    assert_eq!(controls.map(|item| item.title), Some("A B".to_owned()));
+    assert_eq!(normalize_item(&feed, fetched("\u{1}", "", "id")), None);
     Ok(())
 }
 
@@ -483,7 +491,7 @@ fn health_footnotes_report_current_gaps_and_durable_changes() {
             "Feed `flap` failed this run (before)".to_owned(),
         ],
     };
-    let footnote = build_health_footnote(&delta, &[]);
+    let footnote = build_health_footnote(&delta, &[], &[]);
     assert_eq!(
         footnote,
         "Source coverage - NEW: new | RESOLVED: old | FLAPPED (new+resolved this run): flap.",
@@ -502,11 +510,32 @@ fn health_footnotes_report_current_gaps_and_durable_changes() {
             current_news: Some(CurrentNewsStatus::default()),
             ..crate::contract::FetchStatus::default()
         },
+        crate::contract::FetchStatus {
+            source_key: "empty_required".to_owned(),
+            status: "ok".to_owned(),
+            ..crate::contract::FetchStatus::default()
+        },
+        crate::contract::FetchStatus {
+            source_key: "off_season".to_owned(),
+            status: "ok".to_owned(),
+            ..crate::contract::FetchStatus::default()
+        },
+    ];
+    let sources = [
+        source("empty"),
+        Source {
+            threshold: "always".to_owned(),
+            ..source("empty_required")
+        },
+        Source {
+            kind: "sports_schedule".to_owned(),
+            ..source("off_season")
+        },
     ];
     assert_eq!(
-        build_health_footnote(&HealthDelta::default(), &gaps),
-        "Source coverage - UNAVAILABLE: broken | EMPTY NEWS FEEDS: empty.",
-        "continuing failures and empty news feeds disappeared without a health transition"
+        build_health_footnote(&HealthDelta::default(), &gaps, &sources),
+        "Source coverage - UNAVAILABLE: broken | EMPTY FEEDS: empty, empty_required.",
+        "continuing failures and empty feeds disappeared without a health transition"
     );
 
     let logs = vec![

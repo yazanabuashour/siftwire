@@ -30,6 +30,8 @@ const PROMPT_FILE: &str = "siftwire-render.md";
 
 const EXIT_FAILURE_CODE: u8 = 1;
 const EXIT_USAGE: u8 = 64;
+/// This brief was delivered, but an earlier outbox record is still undelivered (`EX_UNAVAILABLE`).
+const EXIT_STUCK_OUTBOX: u8 = 69;
 const EXIT_SOFTWARE: u8 = 70;
 const EXIT_TEMPFAIL: u8 = 75;
 const EXIT_COMMAND_NOT_FOUND: u8 = 127;
@@ -250,6 +252,10 @@ fn prepare_scheduled_host(embedded_prompt: &Path) -> Result<ScheduledHost, Autom
     }
 
     let run_lock = state::acquire_run_lock(&state_paths.lock_file)?;
+    if state::is_dir_no_follow(&state_paths.pending_dir) {
+        outbox::quarantine_unfinished_writes(&state_paths.pending_dir)
+            .map_err(|error| AutomationError::fail(format!("{error:#}")))?;
+    }
     let expected_uid = state::current_uid(&state_paths.state_root)
         .map_err(|error| AutomationError::fail(format!("determine user UID: {error:#}")))?;
     state::require_current_durable_state(&state_paths, expected_uid)?;
@@ -285,7 +291,7 @@ fn run_scheduled_body(host: &ScheduledHost) -> Result<(), AutomationError> {
     };
     // Undelivered records stay pending and retry with the new brief; they must not block it.
     let earlier_deliveries = outbox::process_outbox(&outbox_ctx);
-    state::recover_attempt(&host.state_paths)?;
+    state::recover_attempt(&host.state_paths, &host.db_paths)?;
     let mut active_job = ensure_active_job(host)?;
 
     let siftwire_run_id = active_job
@@ -304,7 +310,7 @@ fn run_scheduled_body(host: &ScheduledHost) -> Result<(), AutomationError> {
         state::clear_active_job(&host.state_paths)
             .map_err(|error| AutomationError::fail(format!("clear active job: {error:#}")))?;
         println!("siftwire automation: recovered completed SiftWire run {siftwire_run_id}");
-        return earlier_deliveries;
+        return earlier_deliveries.map_err(|_reported| stuck_outbox());
     }
     if state::path_exists_or_symlink(&sent_outbox) {
         return Err(AutomationError::fail(format!(
@@ -414,60 +420,56 @@ fn deliver_prepared_plan(
         .map_err(|error| AutomationError::fail(format!("write outbox: {error:#}")))?;
     state::clear_active_job(&host.state_paths)
         .map_err(|error| AutomationError::fail(format!("clear active job: {error:#}")))?;
-    outbox::process_outbox(outbox_ctx)?;
+    let deliveries = outbox::process_outbox(outbox_ctx);
+    if !state::is_regular_file_no_follow(&sent_outbox) {
+        return deliveries;
+    }
     println!("siftwire automation: complete for SiftWire run {siftwire_run_id}");
-    Ok(())
+    deliveries.map_err(|_reported| stuck_outbox())
+}
+
+fn stuck_outbox() -> AutomationError {
+    AutomationError::message(
+        EXIT_STUCK_OUTBOX,
+        "this brief was delivered, but an earlier outbox record is still undelivered".to_owned(),
+    )
 }
 
 fn collect_brief(state_paths: &StatePaths, db_paths: &Paths) -> Result<ActiveJob, AutomationError> {
-    state::remove_if_exists(&state_paths.attempt_result)
-        .and_then(|()| state::remove_if_exists(&state_paths.attempt_stderr))
-        .and_then(|()| state::write_attempt_marker(state_paths))
-        .map_err(|error| AutomationError::fail(format!("write attempt marker: {error:#}")))?;
-
-    let request = BriefRequest {
-        action: "run_brief".to_owned(),
-        dry_run: false,
-        ..BriefRequest::default()
+    let uncommitted = |error: &anyhow::Error| {
+        AutomationError::fail(format!(
+            "run_brief failed ({error:#}); nothing was committed"
+        ))
     };
-    let result = match Store::open(&db_paths.database_path)
-        .and_then(|store| brief::run_action(db_paths.clone(), &store, &request))
-    {
-        Ok(result) => result,
-        Err(error) => {
-            let _stderr_write = state::write_atomic(
-                &state_paths.attempt_stderr,
-                format!("run brief task: {error:#}\n").as_bytes(),
-            );
-            let _result_write = state::write_atomic(&state_paths.attempt_result, b"");
-            return Err(AutomationError::fail(format!(
-                "run_brief failed ({error:#}); durable attempt requires reconciliation: {}",
-                state_paths.attempt_marker.display()
-            )));
-        }
-    };
-    if result.rejected && !result.rejection_reason.is_empty() {
-        state::clear_attempt(state_paths)
-            .map_err(|error| AutomationError::fail(format!("clear rejected attempt: {error:#}")))?;
+    let store = Store::open(&db_paths.database_path).map_err(|error| uncommitted(&error))?;
+    let collection =
+        brief::collect(db_paths.clone(), &store, false).map_err(|error| uncommitted(&error))?;
+    let Some(commit) = collection.commit else {
         return Err(AutomationError::fail(format!(
             "run_brief rejected the request: {}",
-            result.rejection_reason
+            collection.result.rejection_reason
         )));
-    }
-    let Value::Object(brief_map) = serde_json::to_value(&result)
-        .map_err(|error| AutomationError::software(format!("encode run_brief result: {error}")))?
+    };
+    let Value::Object(brief_map) = serde_json::to_value(&collection.result)
+        .map_err(|error| AutomationError::fail(format!("encode run_brief result: {error}")))?
     else {
-        return Err(AutomationError::software(
+        return Err(AutomationError::fail(
             "run_brief result is not one JSON object",
         ));
     };
-    if let Err(diagnostic) = state::validate_brief_object(&brief_map) {
-        let _result_write = state::write_json_atomic(&state_paths.attempt_result, &brief_map);
-        let _stderr_write = state::write_atomic(&state_paths.attempt_stderr, b"");
-        return Err(AutomationError::software(format!(
-            "run_brief result is not recoverable ({diagnostic}); refusing an unsafe retry"
-        )));
-    }
+    state::validate_brief_object(&brief_map).map_err(|diagnostic| {
+        AutomationError::fail(format!(
+            "run_brief result is invalid ({diagnostic}); nothing was committed"
+        ))
+    })?;
+    // Save the result before the commit; the marker lets a later run settle a crash between them.
+    state::write_json_atomic(&state_paths.attempt_result, &brief_map)
+        .and_then(|()| state::write_attempt_marker(state_paths, &commit.run_id))
+        .map_err(|error| AutomationError::fail(format!("write attempt: {error:#}")))?;
+    store
+        .commit_brief_run(&commit)
+        .map_err(|error| AutomationError::fail(format!("commit run_brief: {error:#}")))?;
+    drop(store);
     let job = ActiveJob {
         schema_version: ACTIVE_JOB_SCHEMA.to_owned(),
         brief: brief_map,

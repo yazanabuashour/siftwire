@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{FetchLog, RunDeliveryContext, Store, StoredSentItem, format_timestamp};
+use super::{
+    CollectionBatch, FetchLog, RunDeliveryContext, Store, StoredSentItem, format_timestamp,
+};
 
 pub const RUN_ITEM_MUST_INCLUDE: &str = "must_include";
 pub const RUN_ITEM_CANDIDATE: &str = "candidate";
@@ -54,6 +58,18 @@ pub struct RunDetail {
     pub sent_items: Vec<StoredSentItem>,
 }
 
+/// Everything a finished durable collection publishes.
+#[derive(Clone, Debug, Default)]
+pub struct BriefRunCommit {
+    pub run_id: String,
+    pub collection: CollectionBatch,
+    pub warnings: BTreeMap<String, String>,
+    pub items: Vec<RunItemRow>,
+    pub context: RunDeliveryContext,
+    pub summary: String,
+    pub last_check: Timestamp,
+}
+
 const INSERT_RUN_ITEM_SQL: &str = "INSERT INTO brief_run_item \
     (run_id, category, source_key, source_label, kind, section, threshold, \
     priority_rank, published_at, outlet, title, url, \
@@ -72,33 +88,33 @@ macro_rules! run_item_query {
 }
 
 impl Store {
-    /// Atomically persists run items, delivery context, finish status, `last_check`, and
-    /// bounded evidence retention for a completed durable run.
+    /// Publishes a finished run in one transaction: source markers, fetch evidence, health
+    /// warnings, run items, delivery context, finish status, `last_check`, and evidence retention.
+    ///
+    /// Until this commits, the run changed nothing but its own `running` row, so repeating an
+    /// interrupted collection is safe.
     ///
     /// # Errors
     ///
     /// Returns an error when serialization or `SQLite` writes fail.
-    pub fn finalize_brief_run(
-        &self,
-        run_id: &str,
-        items: &[RunItemRow],
-        context: &RunDeliveryContext,
-        summary: &str,
-        last_check: Timestamp,
-    ) -> Result<()> {
+    pub fn commit_brief_run(&self, run: &BriefRunCommit) -> Result<()> {
+        let run_id = &run.run_id;
         let context_json =
-            serde_json::to_string(context).context("serialize run delivery context")?;
-        let now = format_timestamp(self.timestamp());
-        let last_check_wire = crate::timestamp::wire(last_check);
+            serde_json::to_string(&run.context).context("serialize run delivery context")?;
+        let committed_at = self.timestamp();
+        let now = format_timestamp(committed_at);
+        let last_check_wire = crate::timestamp::wire(run.last_check);
         let transaction = self
             .connection
             .unchecked_transaction()
-            .context("begin brief run finalization")?;
-        if !items.is_empty() {
+            .context("begin brief run commit")?;
+        super::state::persist_collection_tx(&transaction, &run.collection, committed_at)?;
+        super::runs_health::store_health_warnings_tx(&transaction, &run.warnings, &now)?;
+        if !run.items.is_empty() {
             let mut statement = transaction
                 .prepare_cached(INSERT_RUN_ITEM_SQL)
                 .context("prepare run item insert")?;
-            for item in items {
+            for item in &run.items {
                 statement
                     .execute(params![
                         run_id,
@@ -138,13 +154,11 @@ impl Store {
         transaction
             .execute(
                 "UPDATE brief_run SET finished_at = ?1, status = 'ok', summary = ?2 WHERE id = ?3",
-                params![now, summary, run_id],
+                params![now, run.summary, run_id],
             )
             .with_context(|| format!("finish brief run {run_id}"))?;
         super::runs_health::prune_historical_evidence_tx(&transaction)?;
-        transaction
-            .commit()
-            .context("commit brief run finalization")?;
+        transaction.commit().context("commit brief run")?;
         // Compaction is best-effort; never fail a committed run on a transient lock or disk error.
         if let Err(error) = self.maybe_vacuum_freelist() {
             eprintln!("siftwire: post-prune database compaction skipped: {error:#}");

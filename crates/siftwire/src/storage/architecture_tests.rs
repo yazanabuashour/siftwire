@@ -3,7 +3,9 @@
     reason = "assertions report storage contract failures"
 )]
 
-use super::{DeliveryPlan, FetchLog, OutletPolicy, RunListOptions, Store};
+use super::{
+    BriefRunCommit, CollectionBatch, DeliveryPlan, FetchLog, OutletPolicy, RunListOptions, Store,
+};
 use anyhow::{Context, Result};
 use rusqlite::params;
 
@@ -255,17 +257,21 @@ fn fetch_evidence_preserves_new_snapshots_on_reopen() -> Result<()> {
     let temp = tempfile::TempDir::new()?;
     let database = temp.path().join("fetch.sqlite");
     let store = Store::open(&database)?;
-    store.record_collection_batch(
-        &[],
-        &[FetchLog {
-            run_id: "new".to_owned(),
-            source_key: "feed".to_owned(),
-            source_label: "Recorded label".to_owned(),
-            status: "error".to_owned(),
-            ..FetchLog::default()
-        }],
-        &[],
-    )?;
+    let run_id = store.start_run(false)?;
+    store.commit_brief_run(&BriefRunCommit {
+        run_id: run_id.clone(),
+        collection: CollectionBatch {
+            fetch_logs: vec![FetchLog {
+                run_id,
+                source_key: "feed".to_owned(),
+                source_label: "Recorded label".to_owned(),
+                status: "error".to_owned(),
+                ..FetchLog::default()
+            }],
+            ..CollectionBatch::default()
+        },
+        ..BriefRunCommit::default()
+    })?;
     drop(store);
     let reopened = Store::open(&database)?;
     let logs = reopened.recent_fetch_logs(10)?;

@@ -1,14 +1,14 @@
 use std::env;
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::contract::{BriefRequest, BriefResult, Paths};
@@ -16,8 +16,9 @@ use crate::runner::brief;
 use crate::storage::Store;
 
 use super::state::{
-    is_private_owned_file, parse_single_json, path_exists_or_symlink, sorted_dir_entries, sync_dir,
-    write_atomic, write_json_atomic,
+    TEMP_PREFIX, create_private_dir_all, is_private_owned_file, parse_single_json,
+    path_exists_or_symlink, sorted_dir_entries, sync_dir, write_atomic, write_json_atomic,
+    write_json_atomic_via,
 };
 use super::{AutomationError, now_utc_z, scrub_child_env};
 
@@ -127,6 +128,42 @@ pub(super) fn validate_pending_outbox_entry(
         .is_some()
 }
 
+/// Holds unfinished record writes, so a crash never leaves one among the pending records.
+fn staging_dir(pending_dir: &Path) -> PathBuf {
+    pending_dir.with_file_name("tmp")
+}
+
+fn write_record<T: Serialize + ?Sized>(outbox_path: &Path, record: &T) -> Result<()> {
+    let pending_dir = outbox_path
+        .parent()
+        .context("outbox record has no directory")?;
+    write_json_atomic_via(&staging_dir(pending_dir), outbox_path, record)
+}
+
+/// Moves unfinished writes from earlier releases out of the pending records.
+///
+/// The caller holds the run lock, so no writer still owns them.
+pub(super) fn quarantine_unfinished_writes(pending_dir: &Path) -> Result<()> {
+    let staging = staging_dir(pending_dir);
+    for path in sorted_dir_entries(pending_dir)? {
+        let Some(name) = path
+            .file_name()
+            .filter(|name| name.as_encoded_bytes().starts_with(TEMP_PREFIX.as_bytes()))
+        else {
+            continue;
+        };
+        create_private_dir_all(&staging)?;
+        let quarantined = staging.join(name);
+        fs::rename(&path, &quarantined)
+            .with_context(|| format!("quarantine unfinished write {}", path.display()))?;
+        eprintln!(
+            "siftwire automation: quarantined unfinished outbox write: {}",
+            quarantined.display()
+        );
+    }
+    Ok(())
+}
+
 fn parse_outbox_record(bytes: &[u8]) -> Option<ParsedOutbox> {
     let raw = parse_single_json::<Map<String, Value>>(bytes).ok()?;
     if !raw.contains_key("last_delivery_attempt_at") {
@@ -232,7 +269,7 @@ pub(super) fn create_outbox(
         "delivery_recorded_at": Value::Null,
         "delivery_record_source": Value::Null,
     });
-    write_json_atomic(outbox_path, &record)
+    write_record(outbox_path, &record)
 }
 
 pub(super) struct OutboxContext<'a> {
@@ -355,7 +392,7 @@ fn send_email(
     parsed
         .raw
         .insert("mailgate_receipt".to_owned(), Value::Object(raw_receipt));
-    write_json_atomic(outbox_path, &parsed.raw)
+    write_record(outbox_path, &parsed.raw)
         .map_err(|error| AutomationError::fail(format!("update outbox receipt: {error:#}")))
 }
 
@@ -440,7 +477,7 @@ fn confirm_delivery(
         "last_delivery_attempt_at".to_owned(),
         Value::String(now_utc_z()),
     );
-    write_json_atomic(outbox_path, &parsed.raw)
+    write_record(outbox_path, &parsed.raw)
         .map_err(|error| AutomationError::fail(format!("record delivery attempt: {error:#}")))?;
 
     let delivery_key = outbox_path.file_stem().map_or_else(
@@ -499,7 +536,7 @@ fn confirm_delivery(
         "delivery_record_source".to_owned(),
         Value::String("runner-result".to_owned()),
     );
-    write_json_atomic(outbox_path, &parsed.raw)
+    write_record(outbox_path, &parsed.raw)
         .map_err(|error| AutomationError::fail(format!("mark delivery recorded: {error:#}")))
 }
 
@@ -663,7 +700,8 @@ mod tests {
             text: "NO_REPLY".to_owned(),
             ..BriefResult::default()
         };
-        let exact_path = temp.path().join("exact.json");
+        let pending = temp.path().join("pending");
+        let exact_path = pending.join("exact.json");
         assert!(
             create_outbox(&exact_path, &digest, &exact).is_ok(),
             "create exact NO_REPLY outbox failed"
@@ -683,7 +721,7 @@ mod tests {
             html: "<p>HTML</p>\n".to_owned(),
             ..BriefResult::default()
         };
-        let newline_path = temp.path().join("newline.json");
+        let newline_path = pending.join("newline.json");
         assert!(
             create_outbox(&newline_path, &digest, &newline).is_ok(),
             "create newline NO_REPLY outbox failed"

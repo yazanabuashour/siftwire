@@ -88,6 +88,9 @@ fi
 if [ -n "${TEST_MAILGATE_SEND_COUNT:-}" ]; then
   printf 'send\n' >>"$TEST_MAILGATE_SEND_COUNT"
 fi
+case "$request" in
+  *"${TEST_MAILGATE_FAIL_KEY:-no failing key}"*) exit 1 ;;
+esac
 if [ "${TEST_MAILGATE_REJECT:-0}" = "1" ]; then
   printf '%s\n' '{"schema_version":"mailgate/send-result/v2","submission_state":"rejected"}'
   exit 0
@@ -1177,6 +1180,8 @@ fn automation_outbox_retries_confirmation_without_resending_email() -> Result<()
     assert_field(&pending, "delivery_attempt_count", &json!(0));
 
     let saved_plan = take_delivery_plan(&harness.database)?;
+    // Without new stories, the later briefs send nothing and only the saved record is in play.
+    harness.set_stale_news_feed("stale-after-retry.xml")?;
     let send_count = harness.temp.path().join("send.count");
     let first_confirm_fail = harness.run(
         &[],
@@ -1190,10 +1195,9 @@ fn automation_outbox_retries_confirmation_without_resending_email() -> Result<()
     assert_eq!(line_count(&send_count), 1, "Mailgate should send once");
     let after_first = read_json(&pending_path)?;
     assert_field(&after_first, "email_id", &json!("email-1"));
-    assert_field(&after_first, "delivery_attempt_count", &json!(1));
+    assert_field(&after_first, "delivery_attempt_count", &json!(2));
 
     restore_delivery_plan(&harness.database, &saved_plan)?;
-    harness.set_stale_news_feed("stale-after-retry.xml")?;
     let settled = harness.run(&[], &[("TEST_MAILGATE_FORBID_SEND", "1")])?;
     assert!(
         settled.status.success(),
@@ -1205,7 +1209,7 @@ fn automation_outbox_retries_confirmation_without_resending_email() -> Result<()
         .join("outbox/sent")
         .join(pending_path.file_name().context("filename")?);
     let sent = read_json(&sent_path)?;
-    assert_field(&sent, "delivery_attempt_count", &json!(2));
+    assert_field(&sent, "delivery_attempt_count", &json!(3));
     assert_field(&sent, "delivery_record_source", &json!("runner-result"));
     assert_eq!(
         sent.get("idempotency_key"),
@@ -1222,6 +1226,87 @@ fn automation_outbox_retries_confirmation_without_resending_email() -> Result<()
         after_first.get("mailgate_receipt"),
         "mailgate_receipt mutated on final confirmation"
     );
+    Ok(())
+}
+
+#[test]
+fn automation_failed_outbox_record_does_not_block_a_new_brief() -> Result<()> {
+    let harness = AutomationHarness::new()?;
+    harness.init_db()?;
+    harness.set_news_feed("first.xml", &[("First", "https://example.test/first")])?;
+    let pending_dir = harness.state.join("outbox/pending");
+    let sent_dir = harness.state.join("outbox/sent");
+    let names = |dir: &Path| -> Result<Vec<String>> {
+        let mut names = fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    };
+
+    assert_eq!(
+        harness
+            .run(&[], &[("TEST_MAILGATE_REJECT", "1")])?
+            .status
+            .code(),
+        Some(1),
+        "a failed send must fail the run"
+    );
+    let stuck = names(&pending_dir)?;
+    let stuck_name = stuck.first().context("pending record")?;
+    let stuck_path = pending_dir.join(stuck_name);
+    let before = fs::read(&stuck_path)?;
+    let stuck_record = read_json(&stuck_path)?;
+    let stuck_key = stuck_record
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .context("idempotency key")?;
+
+    harness.set_news_feed("second.xml", &[("Second", "https://example.test/second")])?;
+    let continued = harness.run(&[], &[("TEST_MAILGATE_FAIL_KEY", stuck_key)])?;
+    assert_eq!(
+        continued.status.code(),
+        Some(1),
+        "the stuck record must keep failing the run visibly"
+    );
+    assert_eq!(names(&pending_dir)?, stuck, "only the stuck record waits");
+    assert_eq!(fs::read(&stuck_path)?, before, "stuck record was rewritten");
+    assert_eq!(names(&sent_dir)?.len(), 1, "the new brief must be sent");
+    assert!(
+        !harness.state.join("active-job.json").exists(),
+        "the delivered brief left its job active"
+    );
+
+    // Crash after queueing: the job and its undeliverable record both remain.
+    let evidence = retained_evidence_dir(&continued)?;
+    let mut brief = read_json(&evidence.join("brief.json"))?;
+    *brief.get_mut("run_id").context("brief run_id")? = stuck_record
+        .get("siftwire_run_id")
+        .context("stuck run_id")?
+        .clone();
+    fs::write(
+        harness.state.join("active-job.json"),
+        json!({
+            "schema_version": "siftwire-active-job/v2",
+            "brief": brief,
+            "candidate_indexes": [0]
+        })
+        .to_string(),
+    )?;
+    let queued = harness.run(&[], &[("TEST_MAILGATE_FAIL_KEY", stuck_key)])?;
+    assert_eq!(queued.status.code(), Some(1), "stuck record stays visible");
+    assert!(
+        !harness.state.join("active-job.json").exists(),
+        "a queued job must not block the next brief: {}",
+        text(&queued.stderr)
+    );
+    assert_eq!(names(&pending_dir)?, stuck, "queued delivery was lost");
+
+    harness.set_stale_news_feed("stale.xml")?;
+    let settled = harness.run(&[], &[])?;
+    assert!(settled.status.success(), "{}", text(&settled.stderr));
+    assert!(names(&pending_dir)?.is_empty(), "recovered record remains");
+    assert!(sent_dir.join(stuck_name).is_file(), "recovered record lost");
     Ok(())
 }
 

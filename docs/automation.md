@@ -65,8 +65,11 @@ The automation runner strips Resend credentials from child processes
   three times in one run, retaining every raw attempt file. A nonzero child exit
   blocks delivery without a retry, even if it wrote a valid selection.
 - **Delivery:** a pending outbox record holds the immutable bodies and one
-  `siftwire-v2-` idempotency key. Each run finishes pending records first, and
-  collection stays blocked until they finish. Accepted email is never resent.
+  `siftwire-v2-` idempotency key. Each run retries pending records first. A
+  failed or expired record stays pending and makes the run exit nonzero, but the
+  run still collects and delivers a new brief, then retries the record once more.
+  Its stories enter delivery history only once confirmed, so a newer brief can
+  repeat them. Accepted email is never resent.
   Attempt counts are diagnostics, not a retry budget.
 
 Unsupported or malformed records stop the run and stay unchanged. The launcher

@@ -283,7 +283,8 @@ fn run_scheduled_body(host: &ScheduledHost) -> Result<(), AutomationError> {
         mailgate_bin: &host.mailgate_bin,
         expected_uid: host.expected_uid,
     };
-    outbox::process_outbox(&outbox_ctx)?;
+    // Undelivered records stay pending and retry with the new brief; they must not block it.
+    let earlier_deliveries = outbox::process_outbox(&outbox_ctx);
     state::recover_attempt(&host.state_paths)?;
     let mut active_job = ensure_active_job(host)?;
 
@@ -303,12 +304,23 @@ fn run_scheduled_body(host: &ScheduledHost) -> Result<(), AutomationError> {
         state::clear_active_job(&host.state_paths)
             .map_err(|error| AutomationError::fail(format!("clear active job: {error:#}")))?;
         println!("siftwire automation: recovered completed SiftWire run {siftwire_run_id}");
-        return Ok(());
+        return earlier_deliveries;
     }
     if state::path_exists_or_symlink(&sent_outbox) {
         return Err(AutomationError::fail(format!(
             "unexpected outbox state for run {siftwire_run_id}"
         )));
+    }
+    // A crash after queueing leaves the job active; the outbox already owns this delivery.
+    let pending_outbox = host
+        .state_paths
+        .pending_dir
+        .join(format!("{outbox_digest}.json"));
+    if state::is_regular_file_no_follow(&pending_outbox) {
+        state::clear_active_job(&host.state_paths)
+            .map_err(|error| AutomationError::fail(format!("clear active job: {error:#}")))?;
+        println!("siftwire automation: SiftWire run {siftwire_run_id} is waiting in the outbox");
+        return earlier_deliveries;
     }
 
     let selected = select_for_active_job(host, &mut active_job)?;

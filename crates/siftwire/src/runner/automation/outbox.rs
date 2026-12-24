@@ -25,14 +25,6 @@ const OUTBOX_SCHEMA: &str = "siftwire-email-outbox/v2";
 const MAILGATE_VALIDATE_SCHEMA: &str = "mailgate/config-validation/v1";
 const MAILGATE_REQUEST_SCHEMA: &str = "mailgate/send-request/v1";
 const MAILGATE_RESULT_SCHEMA: &str = "mailgate/send-result/v2";
-const VALID_DELIVERY_STATES: &[&str] = &[
-    "provider_accepted",
-    "delivery_delayed",
-    "delivered",
-    "bounced",
-    "failed",
-    "suppressed",
-];
 
 #[derive(Deserialize)]
 struct MailgateValidation {
@@ -425,7 +417,7 @@ fn parse_mailgate_receipt(bytes: &[u8]) -> Option<(Map<String, Value>, MailgateR
 fn is_valid_mailgate_receipt(receipt: &MailgateReceipt) -> bool {
     receipt.schema_version == MAILGATE_RESULT_SCHEMA
         && receipt.submission_state == "provider_accepted"
-        && VALID_DELIVERY_STATES.contains(&receipt.delivery_state.as_str())
+        && !receipt.delivery_state.is_empty()
         && receipt.profile == "siftwire"
         && receipt.provider == "resend"
         && !receipt.provider_message_id.is_empty()
@@ -632,10 +624,22 @@ mod tests {
             "request_digest": "sha256:abcd",
             "replayed": false
         });
-        assert!(
-            parse_mailgate_receipt(receipt.to_string().as_bytes()).is_some(),
-            "valid mailgate receipt rejected"
-        );
+        for (delivery_state, accepted) in [
+            ("provider_accepted", true),
+            ("complained", true),
+            ("future_state", true),
+            ("", false),
+        ] {
+            let mut receipt = receipt.clone();
+            if let Some(field) = receipt.get_mut("delivery_state") {
+                *field = json!(delivery_state);
+            }
+            assert_eq!(
+                parse_mailgate_receipt(receipt.to_string().as_bytes()).is_some(),
+                accepted,
+                "acceptance depends on submission_state, not on delivery_state {delivery_state:?}"
+            );
+        }
         let rejected = json!({
             "schema_version": "mailgate/send-result/v2",
             "submission_state": "rejected"

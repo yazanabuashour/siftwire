@@ -4,7 +4,7 @@
 
 Install ShellCheck separately and run `mise install` for the Rust toolchain
 pinned in `rust-toolchain.toml`. Run commands from the repository root. The
-[repository map](AGENTS.md#code-and-architecture) identifies module owners.
+[repository guide](AGENTS.md#code-and-architecture) states the interface boundaries.
 
 ## Exercise the runner without personal state
 
